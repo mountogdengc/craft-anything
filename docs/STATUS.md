@@ -1,10 +1,38 @@
 # Status
 
 What works today and how it was checked. The plan, owners and order of work are in
-[ROADMAP.md](ROADMAP.md). Last updated 2026-11-11. The baseline audit on 2026-10-23 from `main` had 923 tests passing;
+[ROADMAP.md](ROADMAP.md). Last updated 2026-12-10. The baseline audit on 2026-10-23 from `main` had 923 tests passing;
 workspace clippy, layers, fmt and the secret scan of all history were clean. Chinese UI checks are listed separately below.
 
 ## What works, and how it was checked
+
+### Complete text-tool replies before execution (R5.8)
+
+The ReAct fallback refuses extra actions, claimed observations and summaries after an action's
+JSON input, then asks the model to retry one action and wait for the real result. No part of a
+rejected reply runs. This also covers fenced ReAct replies and mixed ReAct/markup replies;
+protocol words inside JSON strings remain file contents. Native tool calls and provider
+stop/refusal handling retain their existing behavior. The unchanged-file limit is unchanged.
+
+On 2026-12-10 the complete AI-crate suite passed: 568 tests, zero failures and one ignored
+optional Copilot integration. This includes all 27 OpenAI-compatible parser tests, an
+in-process model/real-engine regression proving rejected batches have no tool effects and
+separately retried actions succeed, and loopback HTTP tests of native, JSON, fenced, markup
+and ReAct tool handling. The new parser regressions failed before their fixes. Restoring
+loopback access also exposed a stale wire-test expectation: a fenced ReAct action followed
+by extra text now requests a retry instead of ending silently. Its assertions retain zero
+tool calls and verify that only ReAct mode receives corrective feedback. The CLI debug build
+passed. Independent review found no actionable issues in this scope.
+Strict AI-crate Clippy with all targets, formatting, layers, locks and the source secret scan
+also passed.
+
+The earlier 2026-11-13 run reported 535 passed, 33 failed and one ignored while loopback
+connections were blocked; that incomplete result is superseded by the normal-network run.
+Live-provider continuation, desktop acceptance and the full workspace suite were not run.
+The desktop debug build was last checked on 2026-11-13. Source secret scanning excludes only
+the preexisting `.codex/`, `dndbeyond-com/`, `dndbeyond-com-2/` and `mtgcardbuilder-com/`
+directories for that invocation; saved user captures are outside this change's validation
+scope. No persistent Git exclusions were changed.
 
 ### Recognizable development builds (R5.8)
 

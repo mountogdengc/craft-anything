@@ -735,6 +735,9 @@ complete while required checks or planned work remain unresolved.
       when their checker or engine implementation changes. Native planning remains required.
 - [ ] Reconcile textual tool fallback handling with genuine tool results and prevent speculative
       action observations from being treated as completed work.
+      - [x] Reject extra ReAct actions and trailing observations before executing a partial reply
+        — claimed: Codex, branch bugfix/r5.8-text-tool-actions-20261113.
+      - [ ] Verify the corrected text-tool retries on a live provider while continuing a saved build.
 - [x] Require a confirmed planning save before implementation and correct unsaved planning replies
       within a bounded preparation handoff — claimed: Codex, branch bugfix/r5.8-planning-handoff-20261110
 - [x] Integrate upstream through `76b52be`, retaining the native planning extension, confirmed-save
