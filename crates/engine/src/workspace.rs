@@ -31,6 +31,8 @@ use std::sync::PoisonError;
 pub mod progress;
 
 pub const MANIFEST: &str = "craft.json";
+/// Every manifest writer holds this stable lock from reread through atomic save.
+pub const MANIFEST_LOCK: &str = "inbox/craft.lock";
 
 /// Folders a copy of a project leaves out: what a build makes again, which can be gigabytes.
 const REBUILT: &[&str] = &["node_modules", "target", ".godot", "Library", "Temp", ".venv", "__pycache__", ".next", ".turbo"];
@@ -951,34 +953,90 @@ impl Workspace {
     /// they are on disk, so a writer holding an older copy (a run that started before the person
     /// raised the budget) can't undo their change.
     pub fn save(&self) -> Result<(), ToolError> {
-        let mut m = self.manifest.clone();
-        if let Ok(disk) = Workspace::open(&self.root) {
-            m.take_person_fields(&disk.manifest);
+        self.refuse_read_only()?;
+        let _lock = crate::inbox::lock_record(&self.root, "craft.lock", std::time::Duration::from_secs(2))?;
+        let mut manifest = self.manifest.clone();
+        if let Some(saved) = self.saved_now()? {
+            manifest.take_person_fields(&saved);
         }
-        self.write_manifest(&m)
+        self.write_manifest_locked(&manifest)
     }
 
-    /// Change the fields the person owns (the asset budget, whether assets are generated, the
-    /// actions always allowed): start from what's on disk, apply `f` and save. This is the only
-    /// way they change.
+    /// Change person-owned choices from their latest saved values, under the project lock.
+    /// The callback must not save again while the lock is held.
     pub fn set_person(&mut self, f: impl FnOnce(&mut Manifest)) -> Result<(), ToolError> {
-        if let Ok(disk) = Workspace::open(&self.root) {
-            self.manifest.take_person_fields(&disk.manifest);
-        }
-        f(&mut self.manifest);
-        self.write_manifest(&self.manifest)
+        self.try_set_person(|manifest| {
+            f(manifest);
+            Ok(())
+        })
     }
 
-    fn write_manifest(&self, m: &Manifest) -> Result<(), ToolError> {
-        if self.is_read_only() {
+    /// As `set_person`, but the callback may refuse a change based on the latest saved choices.
+    pub fn try_set_person(&mut self, f: impl FnOnce(&mut Manifest) -> Result<(), ToolError>) -> Result<(), ToolError> {
+        self.refuse_read_only()?;
+        let _lock = crate::inbox::lock_record(&self.root, "craft.lock", std::time::Duration::from_secs(2))?;
+        let mut manifest = self.manifest.clone();
+        if let Some(saved) = self.saved_now()? {
+            manifest.take_person_fields(&saved);
+        }
+        f(&mut manifest)?;
+        self.write_manifest_locked(&manifest)?;
+        self.manifest = manifest;
+        Ok(())
+    }
+
+    /// Missing is allowed for a new project; unreadable existing records are never replaced.
+    fn saved_now(&self) -> Result<Option<Manifest>, ToolError> {
+        match Workspace::open(&self.root) {
+            Ok(saved) => Ok(Some(saved.manifest)),
+            Err(error) if error.code == ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error.with_remediation("Nothing was written. Repair the project file or restore it from a copy, then try again.")),
+        }
+    }
+
+    fn refuse_read_only(&self) -> Result<(), ToolError> {
+        let version = self.manifest.version.max(self.version_on_disk());
+        if version > MANIFEST_VERSION {
             return Err(ToolError::unsupported(format!(
-                "{} was made by a newer Craft Anything (craft.json version {}), so this one doesn't change it.",
-                self.manifest.name, self.manifest.version
+                "{} was made by a newer Craft Anything (craft.json version {version}), so this one doesn't change it.",
+                self.manifest.name
             ))
             .with_remediation("Update Craft Anything to keep working on this project. Nothing was written."));
         }
-        let bytes = serde_json::to_vec_pretty(m).map_err(|e| ToolError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    fn version_on_disk(&self) -> u32 {
+        std::fs::read(self.root.join(MANIFEST))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|value| value.get("version").and_then(Value::as_u64))
+            .map(|version| u32::try_from(version).unwrap_or(u32::MAX))
+            .unwrap_or(0)
+    }
+
+    /// The caller holds the manifest lock; check the format again before the write.
+    fn write_manifest_locked(&self, manifest: &Manifest) -> Result<(), ToolError> {
+        self.refuse_read_only()?;
+        let bytes = serde_json::to_vec_pretty(manifest).map_err(|e| ToolError::internal(e.to_string()))?;
         write_atomic(&self.root.join(MANIFEST), &bytes)
+    }
+
+    /// Save a delayed status only while this snapshot is still current. A later run or person
+    /// edit supersedes it; the comparison and write share the same manifest lock.
+    pub fn set_status_if_unchanged(&mut self, status: Status, note: impl Into<String>) -> Result<bool, ToolError> {
+        self.refuse_read_only()?;
+        let _lock = crate::inbox::lock_record(&self.root, "craft.lock", std::time::Duration::from_secs(2))?;
+        let Some(mut manifest) = self.saved_now()? else { return Ok(false) };
+        if manifest != self.manifest {
+            return Ok(false);
+        }
+        manifest.status = status;
+        manifest.note = note.into();
+        manifest.updated_ms = now_ms();
+        self.write_manifest_locked(&manifest)?;
+        self.manifest = manifest;
+        Ok(true)
     }
 
     /// Set the status and note, and save.
@@ -1523,6 +1581,149 @@ pub fn default_projects_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_delayed_status_cannot_overwrite_a_replacement_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Workspace::create(dir.path(), "x", "A thing", TargetRef::None).unwrap();
+        let mut replacement = old.clone();
+        let held = craft_anything_platform::fs::open_lock_file(&old.root.join(MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let (done, received) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let result = old.set_status_if_unchanged(Status::NeedsYou, "Old queued failure");
+            done.send(result).unwrap();
+        });
+        assert!(received.recv_timeout(std::time::Duration::from_millis(100)).is_err());
+        // A cooperating replacement writer already holding the lock wins first.
+        replacement.manifest.status = Status::Building;
+        replacement.manifest.note = "Replacement is working".into();
+        replacement.write_manifest_locked(&replacement.manifest).unwrap();
+        drop(held);
+        assert!(!received.recv_timeout(std::time::Duration::from_secs(3)).unwrap().unwrap());
+        writer.join().unwrap();
+        let mut current = Workspace::open(&replacement.root).unwrap();
+        assert_eq!(current.manifest.status, Status::Building);
+        assert_eq!(current.manifest.note, "Replacement is working");
+        assert!(current.set_status_if_unchanged(Status::NeedsYou, "Current failure").unwrap());
+        assert_eq!(Workspace::open(&replacement.root).unwrap().manifest.note, "Current failure");
+    }
+
+    #[test]
+    fn a_save_never_recreates_a_missing_project_or_uses_a_file_as_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "kept", "x", TargetRef::None).unwrap();
+        std::fs::remove_file(ws.root.join(MANIFEST_LOCK)).unwrap();
+        std::fs::remove_dir(ws.inbox_dir()).unwrap();
+        std::fs::write(ws.inbox_dir(), b"not a directory").unwrap();
+        assert!(ws.save().is_err());
+        assert_eq!(std::fs::read(ws.inbox_dir()).unwrap(), b"not a directory");
+        std::fs::remove_dir_all(&ws.root).unwrap();
+        assert!(ws.save().is_err());
+        assert!(!ws.root.exists());
+    }
+
+    #[test]
+    fn a_refused_person_change_does_not_modify_memory_or_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "kept", "x", TargetRef::None).unwrap();
+        let before = ws.manifest.clone();
+        assert!(
+            ws.try_set_person(|manifest| {
+                manifest.asset_budget_usd = 1.0;
+                Err(ToolError::invalid("refused"))
+            })
+            .is_err()
+        );
+        assert_eq!(ws.manifest, before);
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest, before);
+        std::fs::write(ws.root.join("craft.lock"), b"a user file").unwrap();
+        ws.save().unwrap();
+        assert_eq!(std::fs::read(ws.root.join("craft.lock")).unwrap(), b"a user file");
+    }
+
+    #[test]
+    fn a_busy_manifest_lock_times_out_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "kept", "x", TargetRef::None).unwrap();
+        let before = std::fs::read(ws.root.join(MANIFEST)).unwrap();
+        let held = craft_anything_platform::fs::open_lock_file(&ws.root.join(MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(ws.save().unwrap_err().code, ErrorCode::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
+        assert_eq!(std::fs::read(ws.root.join(MANIFEST)).unwrap(), before);
+    }
+
+    #[test]
+    fn an_older_copy_cannot_overwrite_a_future_manifest() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Kept", "x", TargetRef::None).unwrap();
+        let mut future: Value = serde_json::from_slice(&std::fs::read(ws.root.join(MANIFEST)).unwrap()).unwrap();
+        future["version"] = (MANIFEST_VERSION + 1).into();
+        future["future_field"] = "retained".into();
+        let bytes = serde_json::to_vec(&future).unwrap();
+        std::fs::write(ws.root.join(MANIFEST), &bytes).unwrap();
+        assert_eq!(ws.save().unwrap_err().code, ErrorCode::NotSupported);
+        assert!(ws.set_person(|m| m.asset_budget_usd = 2.0).is_err());
+        assert_eq!(std::fs::read(ws.root.join(MANIFEST)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_manifest_save_waits_and_keeps_the_persons_newer_choice() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = Workspace::create(dir.path(), "game", "A snake game", TargetRef::None).unwrap();
+        let root = run.root.clone();
+        std::fs::create_dir_all(root.join("inbox")).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(root.join("inbox/craft.lock")).unwrap();
+        held.try_lock().unwrap();
+        run.manifest.status = Status::Incomplete;
+        run.manifest.note = "Required planning work remains".into();
+        let (started_tx, started) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let thread_root = root.clone();
+        let saving = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let outcome = run.save();
+            done.send(outcome.map(|()| Workspace::open(&thread_root).unwrap().manifest)).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = finished.recv_timeout(Duration::from_millis(150));
+        let mut person = Workspace::open(&root).unwrap().manifest;
+        person.asset_budget_usd = 3.0;
+        write_atomic(&root.join(MANIFEST), &serde_json::to_vec_pretty(&person).unwrap()).unwrap();
+        drop(held);
+        let waited = early.is_err();
+        let saved = early.unwrap_or_else(|_| finished.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+        saving.join().unwrap();
+        assert!(waited, "the manifest save must wait for its cross-process lock");
+        assert_eq!(saved.asset_budget_usd, 3.0);
+        assert_eq!(saved.status, Status::Incomplete);
+        assert_eq!(saved.note, "Required planning work remains");
+    }
+
+    #[test]
+    fn a_save_never_writes_over_a_project_file_it_cannot_read() {
+        let d = tempfile::tempdir().unwrap();
+        let mut run = Workspace::create(d.path(), "Kept", "x", TargetRef::None).unwrap();
+        let good = std::fs::read(run.root.join(MANIFEST)).unwrap();
+        let damaged = b"{ not a project file";
+        std::fs::write(run.root.join(MANIFEST), damaged).unwrap();
+        run.manifest.note = "Building".into();
+        assert!(run.save().is_err());
+        assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), damaged, "save wrote over it");
+        let called = std::cell::Cell::new(false);
+        assert!(run.set_person(|_| called.set(true)).is_err());
+        assert!(!called.get(), "the change was decided on the older copy");
+        assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), damaged, "set_person wrote over it");
+        std::fs::write(run.root.join(MANIFEST), &good).unwrap();
+        run.save().unwrap();
+        assert_eq!(Workspace::open(&run.root).unwrap().manifest.note, "Building");
+        std::fs::remove_file(run.root.join(MANIFEST)).unwrap();
+        run.save().unwrap();
+        assert!(Workspace::open(&run.root).is_ok(), "a missing file is written");
+    }
     use super::*;
 
     #[test]

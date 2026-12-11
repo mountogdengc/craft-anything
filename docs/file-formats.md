@@ -22,6 +22,14 @@ version up to the current one, then turn the document into Rust types. The step 
 | `<folder>/standin.json` | `engine::tools::standin_tools` (`analysis::standin::StandIn`; written only by `web_standin_build`) | `STANDIN_VERSION` = 1 (`version`, required) | brought forward | refused, with "update Craft Anything", and never written over |
 | `<project>/feed.json` | `ai::rebuild::feed` (written by the run) | `FEED_VERSION` = 5 (`{version, items}`; a bare list = 0; 4 adds `PlanDismissed`, a folded plan card; 5 marks open steps stopped at a run's end) | read as before, saved as current | never written over; the conversation is rebuilt from the project for display |
 
+Project saves use stable OS-locked entries `inbox/craft.lock` and `inbox/feed.lock`.
+They are synchronization records, not JSON, and remain after closing a project. The reserved
+`inbox/` directory and lock entries must not be links. Opening a lock never truncates an
+existing file or changes its permissions. Manifest saves reread under the lock and refuse
+unreadable or future state. Feed saves preserve answered cards and saved error notices.
+Background writers retry lock contention for at most two seconds; foreground feed writes
+fail promptly rather than waiting. These changes do not change any saved format number.
+
 A saved `User` message with pictures is `{text, pictures: [paths]}`, where the pictures are the
 copies in the project's `attachments/`; one without pictures stays the plain string earlier
 versions wrote.

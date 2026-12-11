@@ -149,17 +149,45 @@ impl FeedLog {
 
     pub(super) fn push(&mut self, item: FeedItem) {
         self.feed.push(item);
-        self.save(true);
+        self.save_with_wait(true, false);
     }
 
-    pub(super) fn answered(&mut self, id: &str, shown: &str) {
+    pub(super) fn answered(&mut self, id: &str, shown: &str) -> bool {
+        self.save_answer(id, shown, false)
+    }
+
+    pub(super) fn answered_background(&mut self, id: &str, shown: &str) {
+        self.save_answer(id, shown, true);
+    }
+
+    fn save_answer(&mut self, id: &str, shown: &str, background: bool) -> bool {
+        let request = self.feed.iter().find_map(|item| match item {
+            FeedItem::Ask { request, .. } if request.id == id => Some(request.clone()),
+            _ => None,
+        });
+        // The inbox may remove the delivered request immediately: keep the original card.
         answered(&mut self.feed, id, shown);
-        self.save(true);
+        let result = request.ok_or_else(|| ToolError::invalid("The answered card is no longer in this conversation.")).and_then(|request| {
+            if background {
+                record_answer_background(&self.root, &request, shown)
+            } else {
+                Workspace::open(&self.root).and_then(|ws| record_answer(&ws, &request, shown))
+            }
+        });
+        if let Err(error) = result {
+            log::warn!("couldn't save the project's answer: {}", error.message);
+            return false;
+        }
+        true
     }
 
     fn save(&mut self, now: bool) {
+        self.save_with_wait(now, true);
+    }
+
+    fn save_with_wait(&mut self, now: bool, background: bool) -> bool {
         if !now && self.saved_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
-            return;
+            return true;
         }
         // Answers given elsewhere while it runs (the CLI, an agent's project_inbox_answer) went
         // into the file; keep them.
@@ -170,10 +198,13 @@ impl FeedLog {
                 }
             }
         }
-        if let Err(e) = save(&self.root, &self.feed) {
+        let result = if background { save_background(&self.root, &self.feed) } else { save(&self.root, &self.feed) };
+        if let Err(e) = result {
             log::warn!("couldn't save the project's feed: {}", e.message);
+            return false;
         }
         self.saved_at = Some(std::time::Instant::now());
+        true
     }
 }
 
@@ -282,6 +313,50 @@ mod tests {
         let mut bare = vec![FeedItem::User(UserItem::Text("A game".into()))];
         apply(&mut bare, &RunEvent::Finished { ok: true, message: "Ready.".into(), paused: false });
         assert!(matches!(bare.last(), Some(FeedItem::User(_))));
+    }
+
+    #[test]
+    fn a_finished_event_retries_a_temporarily_busy_feed_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "x", "A thing", TargetRef::None).unwrap();
+        let held = craft_anything_platform::fs::open_lock_file(&ws.root.join("inbox/feed.lock"), true).unwrap();
+        held.try_lock().unwrap();
+        let copy = ws.clone();
+        let (done, received) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut log = FeedLog::open(&copy);
+            log.record(&RunEvent::Finished { ok: false, message: "Kept terminal explanation".into(), paused: false });
+            done.send(()).unwrap();
+        });
+        let early = received.recv_timeout(Duration::from_millis(100));
+        drop(held);
+        writer.join().unwrap();
+        assert!(early.is_err(), "the worker should retry transient lock contention");
+        assert!(load(&ws).iter().any(|item| matches!(item, FeedItem::Error {message, ..} if message == "Kept terminal explanation")));
+    }
+
+    #[test]
+    fn a_delayed_answer_keeps_a_replacement_runs_new_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "x", "A thing", TargetRef::None).unwrap();
+        let inbox = Inbox::new(ws.inbox_dir());
+        let id = inbox.post(craft_anything_engine::inbox::RequestKind::Question, "Blue?", "", vec![], true, None).unwrap();
+        let mut old = FeedLog::open(&ws);
+        old.save(true);
+        let mut replacement = load(&ws);
+        replacement.push(FeedItem::User(UserItem::Text("Replacement request".into())));
+        replacement.push(FeedItem::Agent { text: "Replacement reply".into(), streaming: true });
+        save(&ws.root, &replacement).unwrap();
+        old.answered_background(&id, "Yes");
+        let after = load(&ws);
+        assert!(
+            after.iter().any(|i| matches!(i, FeedItem::User(user) if user.text() == "Replacement request")),
+            "a delayed answer erased a newer run's request"
+        );
+        assert!(after.iter().any(|i| matches!(i, FeedItem::Agent {text, ..} if text == "Replacement reply")), "a delayed answer erased a newer run's reply");
+        assert!(after.iter().any(|i| matches!(i, FeedItem::Ask {request, answer: Some(a)} if request.id == id && a == "Yes")));
+        let raw: Value = serde_json::from_slice(&std::fs::read(ws.root.join(FEED_FILE)).unwrap()).unwrap();
+        assert!(raw["items"].as_array().unwrap().iter().any(|i| i["Agent"]["streaming"] == true), "answer patches retain live streaming state");
     }
 
     #[test]

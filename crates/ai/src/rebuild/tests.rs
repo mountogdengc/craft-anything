@@ -19,6 +19,81 @@ mod review_regression;
 #[path = "observation_tests.rs"]
 mod observation;
 
+#[test]
+fn a_busy_feed_writer_does_not_block_snapshots_or_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "x", "A thing", TargetRef::None).unwrap();
+    let inbox = Inbox::new(ws.inbox_dir());
+    let id = inbox.post(craft_anything_engine::inbox::RequestKind::Question, "Blue?", "", vec![], true, None).unwrap();
+    let request = inbox.pending().into_iter().find(|r| r.id == id).unwrap();
+    let feed = Arc::new(Mutex::new(feed::FeedLog::open(&ws)));
+    let activity = feed.lock().unwrap().activity();
+    let snapshot = Mutex::new(feed.lock().unwrap().items().to_vec());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut run = RebuildRun {
+        rx,
+        stop: CancelToken::default(),
+        inbox,
+        running: Arc::new(AtomicBool::new(true)),
+        preview: Arc::default(),
+        notes: Arc::default(),
+        clean_room: false,
+        feed: feed.clone(),
+        snapshot,
+        root: ws.root.clone(),
+        started: Instant::now(),
+        activity,
+    };
+    // An answer already shown must survive a live snapshot that has not recorded it yet.
+    feed::answered(&mut run.snapshot.lock().unwrap(), &id, "Yes");
+    assert!(run.feed_now().iter().any(|item| matches!(item, feed::FeedItem::Ask {answer: Some(a), ..} if a == "Yes")));
+    // Restore the unanswered projection to exercise the real foreground answer below.
+    for item in run.snapshot.lock().unwrap().iter_mut() {
+        if let feed::FeedItem::Ask { answer, .. } = item {
+            *answer = None;
+        }
+    }
+    let (ready, started) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let writer_feed = feed.clone();
+    let writer = std::thread::spawn(move || {
+        let mut feed = writer_feed.lock().unwrap();
+        let event = RunEvent::Agent(AgentEvent::TextDelta { text: "kept once".into() });
+        feed.record(&event);
+        tx.send(event).unwrap();
+        ready.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let began = Instant::now();
+    assert_eq!(run.poll().len(), 1);
+    let during = run.feed_now();
+    run.answer_as(&id, &Answer { text: Some("Yes".into()), ..Default::default() }, "Yes").unwrap();
+    assert!(began.elapsed() < Duration::from_secs(1), "foreground operations waited for the feed writer");
+    assert!(during.iter().any(|item| matches!(item, feed::FeedItem::Agent {text, ..} if text == "kept once")));
+    assert!(run.feed_now().iter().any(|item| matches!(item, feed::FeedItem::Ask {request: r, answer: Some(a)} if r.id == request.id && a == "Yes")));
+    let mut replacement = feed::load(&ws);
+    replacement.push(feed::FeedItem::User(feed::UserItem::Text("New run request".into())));
+    replacement.push(feed::FeedItem::Agent { text: "New run reply".into(), streaming: false });
+    feed::save(&ws.root, &replacement).unwrap();
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !feed::load(&ws).iter().any(|item| matches!(item, feed::FeedItem::Ask {answer: Some(a), ..} if a == "Yes")) {
+        assert!(Instant::now() < deadline, "background answer was not saved");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let saved = feed::load(&ws);
+    assert!(
+        saved.iter().any(|item| matches!(item, feed::FeedItem::User(user) if user.text() == "New run request")),
+        "the delayed recorder erased a replacement run"
+    );
+    assert!(saved.iter().any(|item| matches!(item, feed::FeedItem::Agent {text, ..} if text == "New run reply")));
+    let after = run.feed_now();
+    assert_eq!(after.iter().filter(|item| matches!(item, feed::FeedItem::Agent {text, ..} if text == "kept once")).count(), 1);
+    assert!(run.poll().is_empty(), "a snapshot must not replay queued events");
+}
+
 // Helpers that take a built-in kind's id, so each test reads as one line.
 fn kind(id: &str) -> Arc<dyn TargetKind> {
     KindRegistry::built_in().get(id).unwrap()
@@ -529,6 +604,7 @@ fn a_note_written_for_the_hook_carries_its_answers() {
     questions::add(&ws, asked.clone()).unwrap();
     let (_tx, rx) = std::sync::mpsc::channel();
     let feed = Arc::new(Mutex::new(feed::FeedLog::open(&ws)));
+    let snapshot = Mutex::new(feed.lock().unwrap_or_else(PoisonError::into_inner).items().to_vec());
     let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
     let run = RebuildRun {
         rx,
@@ -538,6 +614,7 @@ fn a_note_written_for_the_hook_carries_its_answers() {
         preview: Arc::default(),
         notes: Arc::default(),
         clean_room: false,
+        snapshot,
         feed,
         root: ws.root.clone(),
         started: Instant::now(),

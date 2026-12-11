@@ -3351,3 +3351,39 @@ fn a_very_long_app_file_name_keeps_start_inside_the_window() {
     let start = h.get_by_label("Start").rect();
     assert!(start.left() >= 0.0 && start.right() <= content.right(), "Start ({start:?}) stays inside the window ({content:?})");
 }
+
+#[test]
+fn the_project_row_under_the_prompt_box_stays_reachable_at_200_percent() {
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    for lines in [1, 8] {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let mut h = harness_sized(egui::vec2(760.0, 520.0), move || {
+            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            a.workspace = Some(ws);
+            a.state.screen = Screen::Project;
+            a.state.project_input = "a line of text\n".repeat(lines);
+            a
+        });
+        h.ctx.set_zoom_factor(2.0);
+        h.run_steps(6);
+        let viewport = h.ctx.content_rect();
+        let case = format!("{lines} line(s) at 760 x 520 and 200%");
+        let feed = h.ctx.data(|d| d.get_temp::<f32>(egui::Id::new("project-feed-height"))).expect("the feed viewport was recorded");
+        let clip = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("project-composer-clip"))).expect("the composer viewport was recorded");
+        assert!(feed >= 60.0, "the feed viewport is only {feed} points tall, {case}");
+        for label in ["Send (Enter)", "Approvals", "Change it", "Just ask"] {
+            let rect = h.get_by_label(label).rect();
+            if !clip.contains_rect(rect) {
+                h.get_by_label(label).scroll_to_me();
+                h.run_steps(3);
+            }
+            let rect = h.get_by_label(label).rect();
+            assert!(clip.contains_rect(rect), "{label} at {rect:?} is outside the composer {clip:?}, {case}");
+            assert!(viewport.contains_rect(rect), "{label} at {rect:?} is outside {viewport:?}, {case}");
+        }
+        h.get_by_label("Approvals").click();
+        h.run_steps(2);
+        assert!(egui::Popup::is_id_open(&h.ctx, egui::Id::new("project-approvals")), "the menu opened, {case}");
+    }
+}

@@ -267,6 +267,7 @@ pub struct RebuildRun {
     clean_room: bool,
     /// The project's conversation, kept in its folder.
     feed: Arc<Mutex<feed::FeedLog>>,
+    snapshot: Mutex<Vec<feed::FeedItem>>,
     pub root: PathBuf,
     started: Instant,
     activity: Arc<activity::Activity>,
@@ -330,6 +331,8 @@ impl RebuildRun {
         if let Some(shown) = opts.shown.clone() {
             feed.lock().unwrap_or_else(PoisonError::into_inner).push(feed::FeedItem::User(feed::UserItem::new(shown, opts.shown_pictures.clone())));
         }
+        let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
+        let snapshot = feed.lock().unwrap_or_else(PoisonError::into_inner).items().to_vec();
         let ctx = Worker {
             wake: opts.wake.clone(),
             engine: hub.engine.clone(),
@@ -371,8 +374,7 @@ impl RebuildRun {
                 r2.store(false, Ordering::SeqCst);
             })
             .map_err(|e| ToolError::internal(e.to_string()))?;
-        let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
-        Ok(RebuildRun { rx, stop, inbox, running, preview, notes, clean_room, feed, root, started: Instant::now(), activity })
+        Ok(RebuildRun { rx, stop, inbox, running, preview, notes, clean_room, feed, snapshot: Mutex::new(snapshot), root, started: Instant::now(), activity })
     }
 
     /// Add something while it works; the agent reads it at its next step, and only then does it
@@ -437,15 +439,40 @@ impl RebuildRun {
     }
 
     pub fn poll(&mut self) -> Vec<RunEvent> {
-        self.rx.try_iter().collect()
+        let events: Vec<_> = self.rx.try_iter().collect();
+        let mut snapshot = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+        for event in &events {
+            feed::apply(&mut snapshot, event);
+        }
+        events
     }
 
     /// The project's conversation as the run has it now, for showing a project that is already
     /// building. Events not yet polled are in it, so they're dropped from the queue.
     pub fn feed_now(&mut self) -> Vec<feed::FeedItem> {
-        let feed = self.feed.lock().unwrap_or_else(PoisonError::into_inner);
+        let feed = match self.feed.try_lock() {
+            Ok(feed) => feed,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return self.snapshot.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+        };
         while self.rx.try_recv().is_ok() {}
-        feed.items().to_vec()
+        let mut snapshot = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+        let answers: std::collections::HashMap<_, _> = snapshot
+            .iter()
+            .filter_map(|item| match item {
+                feed::FeedItem::Ask { request, answer: Some(answer) } => Some((request.id.clone(), answer.clone())),
+                _ => None,
+            })
+            .collect();
+        *snapshot = feed.items().to_vec();
+        for item in snapshot.iter_mut() {
+            if let feed::FeedItem::Ask { request, answer } = item
+                && answer.is_none()
+            {
+                *answer = answers.get(&request.id).cloned();
+            }
+        }
+        snapshot.clone()
     }
 
     /// Answer a question or approval card.
@@ -456,7 +483,23 @@ impl RebuildRun {
     /// Answer a card; `shown` is how the answer appears in the project's feed.
     pub fn answer_as(&self, id: &str, answer: &Answer, shown: &str) -> Result<(), ToolError> {
         self.inbox.answer(id, answer)?;
-        self.feed.lock().unwrap_or_else(PoisonError::into_inner).answered(id, shown);
+        feed::answered(&mut self.snapshot.lock().unwrap_or_else(PoisonError::into_inner), id, shown);
+        let saved = match self.feed.try_lock() {
+            Ok(mut feed) => feed.answered(id, shown),
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner().answered(id, shown),
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        };
+        if !saved {
+            let feed = self.feed.clone();
+            let id = id.to_string();
+            let shown = shown.to_string();
+            std::thread::Builder::new()
+                .name("Record project answer".into())
+                .spawn(move || {
+                    feed.lock().unwrap_or_else(PoisonError::into_inner).answered_background(&id, &shown);
+                })
+                .map_err(|error| ToolError::io("Record the project answer", error))?;
+        }
         Ok(())
     }
 

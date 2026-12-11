@@ -1,10 +1,37 @@
 # Status
 
 What works today and how it was checked. The plan, owners and order of work are in
-[ROADMAP.md](ROADMAP.md). Last updated 2026-12-10. The baseline audit on 2026-10-23 from `main` had 923 tests passing;
+[ROADMAP.md](ROADMAP.md). Last updated 2026-12-11. The baseline audit on 2026-10-23 from `main` had 923 tests passing;
 workspace clippy, layers, fmt and the secret scan of all history were clean. Chinese UI checks are listed separately below.
 
 ## What works, and how it was checked
+
+### Responsive large projects and safer saves (R5.8)
+
+Settled offscreen conversation rows reuse measured heights. Keyboard navigation, text selection
+and accessibility retain full rendering; content changes invalidate cached rows. The composer
+scrolls within its own bounded viewport, keeping project controls reachable at high zoom.
+
+Manifest saves serialize reread and atomic write through a stable reserved lock, retain the
+latest person-owned settings and refuse damaged/unreadable/future records. Failed remembered
+approvals still permit the one-time action and leave a saved explanation. That explanation
+appears on the next feed reload; immediate live delivery remains outside this batch. Foreground
+feed reads and answers avoid waiting for background persistence; workers retry brief contention.
+Delayed queued-failure saves cannot replace a newer manifest. The final merge review also caught
+and fixed a delayed answer overwriting a replacement run's conversation: answer saves now patch
+only the answered card under the feed lock, retaining newer messages and raw streaming state.
+Planning state version 1, manifest version 6, required planning preparation/readiness and strict Incomplete outcomes remain intact.
+
+Windows validation passed 539 distinct scoped tests, with one existing live-clipboard test
+ignored: platform lock/atomic-file helpers; engine manifest/feed/inbox, migrations and planning
+storage/session/comparison integrations; planning store; all rebuild tests; MCP; and UI unit,
+smoke, planning and headless parity tests. The new long-history, high-zoom, corrupt/future-save,
+consent and transient-contention regressions exposed failures before their fixes. Independent
+review findings were resolved. Desktop/CLI debug builds, strict affected-crate Clippy,
+formatting, layers, locks, secrets and shared L0–L2 WebAssembly checks passed.
+The UI suite is broader than one layout test because the shared prompt box also serves other
+screens. No saved user projects, live AI providers, native non-Windows runs, release packaging
+or full workspace suite were used.
 
 ### Complete text-tool replies before execution (R5.8)
 

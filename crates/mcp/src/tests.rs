@@ -469,3 +469,33 @@ fn restricted_mode_server_options_from_env() {
     assert!(opts.allow_web);
     assert!(opts.allow_capture);
 }
+
+#[test]
+fn an_unsaved_always_approval_is_reported_without_overwriting_the_manifest() {
+    use craft_anything_engine::inbox::{Answer, Inbox, InboxDir};
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "t", "r", TargetRef::None).unwrap();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+    let server = Server::new(engine, ServerOptions::default(), Box::new(Buf::default()));
+    let inbox_root = ws.inbox_dir();
+    let manifest = ws.root.join("craft.json");
+    let answerer = std::thread::spawn(move || {
+        let inbox = Inbox::new(inbox_root);
+        for _ in 0..400 {
+            if let Some(request) = inbox.pending().first() {
+                std::fs::write(&manifest, b"{ broken project").unwrap();
+                inbox.answer(&request.id, &Answer { allow: Some(true), always: true, ..Default::default() }).unwrap();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the approval was never requested");
+    });
+    assert_eq!(server.ask_consent("web_session_run", "why", &CancelToken::default()), Some(true));
+    answerer.join().unwrap();
+    assert_eq!(std::fs::read(ws.root.join("craft.json")).unwrap(), b"{ broken project");
+    assert!(craft_anything_engine::feed::load(&ws).iter().any(|item| matches!(item,
+        craft_anything_engine::feed::FeedItem::Error { message, .. } if message.contains("couldn't be saved"))));
+}

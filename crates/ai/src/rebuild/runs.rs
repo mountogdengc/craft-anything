@@ -138,7 +138,14 @@ impl RunSet {
                 }
                 Err(e) => {
                     let message = e.for_people();
-                    let _ = keep.set_status(Status::NeedsYou, message.clone());
+                    let note = message.clone();
+                    if let Err(error) = std::thread::Builder::new().name("Record queued project failure".into()).spawn(move || {
+                        if let Err(error) = keep.set_status_if_unchanged(Status::NeedsYou, note) {
+                            log::warn!("couldn't save a queued project's failure: {}", error.message);
+                        }
+                    }) {
+                        log::warn!("couldn't start saving a queued project's failure: {error}");
+                    }
                     out.push((root, RunEvent::Finished { ok: false, message, paused: false }));
                 }
             }
@@ -409,10 +416,19 @@ mod tests {
         set.start(&hub, a.clone(), RunOptions::default()).unwrap();
         assert_eq!(set.start(&hub, b.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 1 });
         fake.finish(&a.root);
+        let held = craft_anything_platform::fs::open_lock_file(&b.root.join("inbox/craft.lock"), true).unwrap();
+        held.try_lock().unwrap();
+        let started = std::time::Instant::now();
         let events = set.poll(&hub);
+        assert!(started.elapsed() < Duration::from_secs(1), "poll waited for the manifest writer");
+        drop(held);
         assert!(events.contains(&(b.root.clone(), RunEvent::Finished { ok: false, message: "No coding agent.".into(), paused: false })), "{events:?}");
         assert!(!set.any_busy());
-        assert_eq!(Workspace::open(&b.root).unwrap().manifest.status, Status::NeedsYou);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while Workspace::open(&b.root).unwrap().manifest.status != Status::NeedsYou {
+            assert!(std::time::Instant::now() < deadline, "queued failure was not saved");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

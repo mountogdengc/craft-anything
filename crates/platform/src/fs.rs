@@ -18,6 +18,84 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), ToolError> 
     write_impl(path, bytes, true)
 }
 
+/// A stable lock entry and its containing directory. Windows keeps that directory from
+/// being renamed while the lock is in use; Unix opens the entry relative to its directory handle.
+pub struct LockFile {
+    file: std::fs::File,
+    _directory: std::fs::File,
+}
+
+impl LockFile {
+    pub fn try_lock(&self) -> Result<(), std::fs::TryLockError> {
+        self.file.try_lock()
+    }
+}
+
+/// Open the final directory itself, refusing a link rather than traversing it.
+fn lock_directory(path: &Path) -> Result<std::fs::File, ToolError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // BACKUP_SEMANTICS | OPEN_REPARSE_POINT; omit FILE_SHARE_DELETE to hold its identity.
+        options.custom_flags(0x0200_0000 | 0x0020_0000).share_mode(0x1 | 0x2);
+    }
+    let directory = options.open(path).map_err(|error| ToolError::io(path.display(), error))?;
+    let metadata = directory.metadata().map_err(|error| ToolError::io(path.display(), error))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(ToolError::invalid("The record directory isn't a regular directory."));
+    }
+    Ok(directory)
+}
+
+fn lock_entry(directory: &std::fs::File, path: &Path, create: bool) -> Result<std::fs::File, ToolError> {
+    #[cfg(unix)]
+    let file = {
+        use nix::fcntl::{OFlag, openat};
+        use nix::sys::stat::Mode;
+        let name = path.file_name().ok_or_else(|| ToolError::invalid("The record lock has no file name."))?;
+        let mut flags = OFlag::O_RDWR | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+        if create {
+            flags |= OFlag::O_CREAT;
+        }
+        let owned = openat(directory, name, flags, Mode::S_IRUSR | Mode::S_IWUSR)
+            .map_err(|error| ToolError::io(path.display(), std::io::Error::from_raw_os_error(error as i32)))?;
+        std::fs::File::from(owned)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let _ = directory;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(create);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            options.custom_flags(0x0020_0000);
+        }
+        options.open(path).map_err(|error| ToolError::io(path.display(), error))?
+    };
+    let metadata = file.metadata().map_err(|error| ToolError::io(path.display(), error))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(ToolError::invalid("The record lock isn't a regular file."));
+    }
+    Ok(file)
+}
+
+/// Open an owner-only regular lock file without following a raced-in leaf or final-directory
+/// link. Never creates parents, truncates existing data or changes existing file permissions.
+pub fn open_lock_file(path: &Path, create: bool) -> Result<LockFile, ToolError> {
+    let parent = path.parent().ok_or_else(|| ToolError::invalid("The record lock has no directory."))?;
+    let directory = lock_directory(parent)?;
+    let file = lock_entry(&directory, path, create)?;
+    Ok(LockFile { file, _directory: directory })
+}
+
 fn write_impl(path: &Path, bytes: &[u8], private: bool) -> Result<(), ToolError> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
@@ -124,6 +202,58 @@ pub fn backup_once(from: &Path, to: &Path) -> Result<bool, ToolError> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_held_record_directory_cannot_be_replaced_on_windows() {
+        #[cfg(windows)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = dir.path().join("inbox");
+            std::fs::create_dir(&parent).unwrap();
+            let held = open_lock_file(&parent.join("record.lock"), true).unwrap();
+            assert!(std::fs::rename(&parent, dir.path().join("moved")).is_err());
+            drop(held);
+            std::fs::rename(&parent, dir.path().join("moved")).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_raced_directory_link_cannot_redirect_a_lock_entry() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("inbox");
+        let moved = dir.path().join("moved");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let directory = lock_directory(&parent).unwrap();
+        std::fs::rename(&parent, &moved).unwrap();
+        symlink(&outside, &parent).unwrap();
+        let file = lock_entry(&directory, &parent.join("record.lock"), true).unwrap();
+        file.try_lock().unwrap();
+        assert!(moved.join("record.lock").is_file());
+        assert!(!outside.join("record.lock").exists());
+        assert!(open_lock_file(&parent.join("other.lock"), true).is_err());
+        symlink(outside.join("victim"), moved.join("leaf.lock")).unwrap();
+        assert!(open_lock_file(&moved.join("leaf.lock"), true).is_err());
+        assert!(!outside.join("victim").exists());
+    }
+
+    #[test]
+    fn lock_files_preserve_contents_and_require_a_regular_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.lock");
+        std::fs::write(&path, b"kept").unwrap();
+        let file = open_lock_file(&path, true).unwrap();
+        file.try_lock().unwrap();
+        drop(file); // Windows excludes reads through another handle while exclusively locked.
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+        assert!(open_lock_file(dir.path(), true).is_err());
+        let missing = dir.path().join("missing").join("record.lock");
+        assert!(open_lock_file(&missing, true).is_err());
+        assert!(!missing.parent().unwrap().exists());
+    }
     use super::*;
 
     #[test]
