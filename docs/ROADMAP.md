@@ -727,6 +727,9 @@ complete while required checks or planned work remain unresolved.
 - [x] Add versioned build plans with phases, required inputs, acceptance criteria, headless tools,
       builder integration and a project view; evaluate every final check and preserve an incomplete
       preview when verification fails — claimed: Codex, branch feature/r5.8-build-planning
+- [ ] Backport the first reviewed upstream batch: responsive large-project histories and
+      serialized, fail-closed project saves, preserving the planning extension.
+      — claimed: Codex, branch bugfix/r5.8-responsive-safe-saves-20261211
 - [ ] Capture authenticated workflows and nested route/section states, and report redirected or
       unavailable reference destinations as missing evidence.
 - [ ] Add interaction and persistence checks tied to the planned workflows; invalidate verification
