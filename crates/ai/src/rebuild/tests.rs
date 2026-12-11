@@ -72,6 +72,10 @@ fn a_busy_feed_writer_does_not_block_snapshots_or_answers() {
     assert!(began.elapsed() < Duration::from_secs(1), "foreground operations waited for the feed writer");
     assert!(during.iter().any(|item| matches!(item, feed::FeedItem::Agent {text, ..} if text == "kept once")));
     assert!(run.feed_now().iter().any(|item| matches!(item, feed::FeedItem::Ask {request: r, answer: Some(a)} if r.id == request.id && a == "Yes")));
+    let mut replacement = feed::load(&ws);
+    replacement.push(feed::FeedItem::User(feed::UserItem::Text("New run request".into())));
+    replacement.push(feed::FeedItem::Agent { text: "New run reply".into(), streaming: false });
+    feed::save(&ws.root, &replacement).unwrap();
     release.send(()).unwrap();
     writer.join().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -79,6 +83,12 @@ fn a_busy_feed_writer_does_not_block_snapshots_or_answers() {
         assert!(Instant::now() < deadline, "background answer was not saved");
         std::thread::sleep(Duration::from_millis(5));
     }
+    let saved = feed::load(&ws);
+    assert!(
+        saved.iter().any(|item| matches!(item, feed::FeedItem::User(user) if user.text() == "New run request")),
+        "the delayed recorder erased a replacement run"
+    );
+    assert!(saved.iter().any(|item| matches!(item, feed::FeedItem::Agent {text, ..} if text == "New run reply")));
     let after = run.feed_now();
     assert_eq!(after.iter().filter(|item| matches!(item, feed::FeedItem::Agent {text, ..} if text == "kept once")).count(), 1);
     assert!(run.poll().is_empty(), "a snapshot must not replay queued events");

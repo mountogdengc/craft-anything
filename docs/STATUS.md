@@ -17,10 +17,12 @@ latest person-owned settings and refuse damaged/unreadable/future records. Faile
 approvals still permit the one-time action and leave a saved explanation. That explanation
 appears on the next feed reload; immediate live delivery remains outside this batch. Foreground
 feed reads and answers avoid waiting for background persistence; workers retry brief contention.
-Delayed queued-failure saves cannot replace a newer manifest. Planning state version 1, manifest
-version 6, required planning preparation/readiness and strict Incomplete outcomes remain intact.
+Delayed queued-failure saves cannot replace a newer manifest. The final merge review also caught
+and fixed a delayed answer overwriting a replacement run's conversation: answer saves now patch
+only the answered card under the feed lock, retaining newer messages and raw streaming state.
+Planning state version 1, manifest version 6, required planning preparation/readiness and strict Incomplete outcomes remain intact.
 
-Windows validation passed 537 distinct scoped tests, with one existing live-clipboard test
+Windows validation passed 539 distinct scoped tests, with one existing live-clipboard test
 ignored: platform lock/atomic-file helpers; engine manifest/feed/inbox, migrations and planning
 storage/session/comparison integrations; planning store; all rebuild tests; MCP; and UI unit,
 smoke, planning and headless parity tests. The new long-history, high-zoom, corrupt/future-save,

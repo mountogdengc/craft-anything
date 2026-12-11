@@ -52,12 +52,12 @@ before saving. The lock helper retains the directory handle to prevent final-dir
 | Scoped Windows checks | Passed | Ignored |
 |---|---:|---:|
 | Platform fs helpers | 5 | 0 |
-| Engine workspace, feed, inbox, migrations, planning storage/session and comparison | 69 | 0 |
+| Engine workspace, feed, inbox, migrations, planning storage/session and comparison | 70 | 0 |
 | Planning crate and store integration | 12 | 0 |
-| Rebuild module (including no-write limits, continuation and planning/readiness) | 209 | 0 |
+| Rebuild module (including no-write limits, continuation and planning/readiness) | 210 | 0 |
 | MCP library and consent | 23 | 0 |
 | UI library, smoke, planning and headless parity | 219 | 1 |
-| Total distinct tests | 537 | 1 |
+| Total distinct tests | 539 | 1 |
 
 The ignored test replaces the host clipboard and remains opt-in. Desktop/CLI debug builds,
 strict Clippy for the five affected crates with all targets, fmt, layers, locks, secrets and the
@@ -71,5 +71,11 @@ release packaging was attempted. Unix race coverage is present but was not execu
 the nix 0.31.3 safe openat API was checked against its published source. Approval failure notices
 are saved and survive stale snapshots, but direct live delivery remains a roadmap follow-up.
 
-Independent branch review found no remaining blocking issues. The branch is based on the current
-origin/main and will be proposed through a draft pull request; it is not merged by this task.
+Opened as PR #8 against main. The final pre-merge review reproduced a delayed-answer data-loss
+race: a detached old run could save its full feed after a replacement run had added messages.
+The regression failed before the fix. Both answer paths now patch only the original answered
+card into the latest raw feed under its lock, preserving replacement rows and streaming state.
+A lock-contention test also covers a missing card, existing shown answer and corrupt-feed refusal.
+The affected feed/rebuild/MCP/UI tests, CLI/desktop builds, affected Clippy and source gates were
+rerun after the fix; independent review found no remaining blockers. Planning code is unchanged.
+No full workspace or live-provider tests were added for this focused persistence correction.

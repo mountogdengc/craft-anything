@@ -638,6 +638,11 @@ made existing UI mutex reads and queued-failure writes wait. Keep retries on wor
 nonwaiting feed snapshots/answers in foreground clients, preserve queued events and optimistic
 answers, and refuse delayed failure status writes after a newer manifest supersedes them.
 
+**A detached answer saved a completed run's whole conversation.** Another run had already added
+messages, which the old snapshot erased despite taking the file lock. A delayed answer is an
+answer-only patch: reread the latest raw feed under its lock, retain every row and streaming flag,
+append the captured request if missing, fill an unanswered card, then write before unlocking.
+
 **Two writers to one file.** The app and the rebuild run both wrote `feed.json`. Give each persisted
 file one owner; when another writer is unavoidable (an answer given from the CLI while a run is
 going), merge what's on disk before saving instead of overwriting it.

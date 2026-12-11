@@ -295,16 +295,77 @@ pub fn note_approval_not_saved(ws: &Workspace, error: &ToolError) {
 /// question, taken before it was answered: one the saved conversation doesn't have yet (posted
 /// from outside a run) is added with its answer, rather than lost once it stops waiting (#176).
 pub fn record_answer(ws: &Workspace, request: &Request, shown: &str) -> Result<(), ToolError> {
-    let mut feed = load(ws);
+    record_answer_waiting(&ws.root, request, shown, std::time::Duration::ZERO, || Ok(history(ws)))
+}
+
+/// Patch just an answer into the latest saved feed, retrying brief contention on a worker.
+/// Never saves a detached run's old conversation over a replacement run's messages.
+pub fn record_answer_background(root: &Path, request: &Request, shown: &str) -> Result<(), ToolError> {
+    record_answer_waiting(root, request, shown, std::time::Duration::from_secs(2), || Workspace::open(root).map(|ws| history(&ws)))
+}
+
+fn record_answer_waiting(
+    root: &Path,
+    request: &Request,
+    shown: &str,
+    wait: std::time::Duration,
+    fallback: impl FnOnce() -> Result<Vec<FeedItem>, ToolError>,
+) -> Result<(), ToolError> {
+    let _guard = crate::inbox::lock_record(root, "feed.lock", wait)?;
+    let mut feed = match saved_items(root)? {
+        Some(feed) => feed,
+        None => fallback()?,
+    };
     if !feed.iter().any(|i| matches!(i, FeedItem::Ask { request: r, .. } if r.id == request.id)) {
         feed.push(FeedItem::Ask { request: request.clone(), answer: None });
     }
     answered(&mut feed, &request.id, shown);
-    save(&ws.root, &feed)
+    write_feed(root, feed)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_background_answer_reads_the_latest_feed_after_waiting_for_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "x", "A thing", TargetRef::None).unwrap();
+        let inbox = Inbox::new(ws.inbox_dir());
+        let id = inbox.post(crate::inbox::RequestKind::Question, "Blue?", "", vec![], true, None).unwrap();
+        let request = inbox.pending().into_iter().find(|r| r.id == id).unwrap();
+        save(&ws.root, &[]).unwrap();
+        let held = crate::inbox::lock_record(&ws.root, "feed.lock", std::time::Duration::ZERO).unwrap();
+        let copy = ws.clone();
+        let (done, received) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            done.send(record_answer_background(&copy.root, &request, "Yes")).unwrap();
+        });
+        assert!(received.recv_timeout(std::time::Duration::from_millis(100)).is_err());
+        // Another cooperating writer commits newer rows while holding the stable lock.
+        write_feed(&ws.root, vec![FeedItem::User(UserItem::Text("Newest request".into())), FeedItem::Agent { text: "Newest reply".into(), streaming: true }])
+            .unwrap();
+        drop(held);
+        received.recv_timeout(std::time::Duration::from_secs(3)).unwrap().unwrap();
+        writer.join().unwrap();
+        let latest = saved_items(&ws.root).unwrap().unwrap();
+        assert!(matches!(&latest[0], FeedItem::User(u) if u.text() == "Newest request"));
+        assert!(matches!(&latest[1], FeedItem::Agent {text, streaming: true} if text == "Newest reply"));
+        assert!(matches!(&latest[2], FeedItem::Ask {request, answer: Some(a)} if request.id == id && a == "Yes"));
+        assert_eq!(latest.len(), 3);
+        let before = std::fs::read(ws.root.join(FEED_FILE)).unwrap();
+        std::fs::write(ws.root.join(FEED_FILE), b"broken").unwrap();
+        let question = latest
+            .iter()
+            .find_map(|item| match item {
+                FeedItem::Ask { request, .. } => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        assert!(record_answer_background(&ws.root, question, "Changed").is_err());
+        assert_eq!(std::fs::read(ws.root.join(FEED_FILE)).unwrap(), b"broken");
+        std::fs::write(ws.root.join(FEED_FILE), &before).unwrap();
+        record_answer_background(&ws.root, question, "Changed").unwrap();
+        assert_eq!(std::fs::read(ws.root.join(FEED_FILE)).unwrap(), before, "an existing shown answer is not replaced");
+    }
 
     #[test]
     fn an_approval_notice_waits_for_a_background_feed_writer() {
