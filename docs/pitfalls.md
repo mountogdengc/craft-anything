@@ -118,6 +118,14 @@ names (`git merge-base --is-ancestor <fix> <release tag>`), and check the messag
 
 ## Tests
 
+**A text reply requested two actions, but only the first ran.** The builder updated its plan,
+silently lost its file edit, then claimed the rebuilt output contained that change. A ReAct
+reply must be consumed completely before dispatch: reject extra actions or fabricated observations
+and ask for one action at a time. Check fenced and mixed-protocol replies too; markers inside
+JSON file contents remain data. An in-process model with the real engine can verify actual tool
+effects without depending on a local HTTP server. Run the wire tests with loopback access too:
+a blocked transport can hide stale retry expectations even when the parser regressions pass.
+
 **An upstream check contract changed while saved passing rounds kept the old meaning.** A
 mechanics verdict based on source literals must not survive as runtime verification. Reject that
 legacy saved-result shape and exercise a saved-cache resume, not only fresh checks. When the new

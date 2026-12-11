@@ -542,6 +542,8 @@ pub enum ReactStep {
         input: Value,
     },
     Final(String),
+    /// An action reply that cannot be executed in full; nothing in it may run.
+    Retry,
     /// Plain text with no protocol markers (treated as the answer).
     Text(String),
 }
@@ -554,33 +556,65 @@ pub fn parse_react(text: &str) -> ReactStep {
     // Preserve a whole fenced ReAct step, but do not treat markers inside a JSON answer or
     // ordinary code example as instructions.
     let lead = text.trim();
-    let fenced_protocol = backtick_fence(lead).is_some_and(|(_, body)| {
-        let body = body.trim_start();
-        ["Action:", "Thought:", "Final Answer:"].into_iter().any(|marker| body.starts_with(marker))
-    });
-    if lead.starts_with(['{', '[']) || (lead.starts_with("```") && !fenced_protocol) {
+    let protocol = if lead.starts_with("```") {
+        let Some((_, body, trailing)) = leading_backtick_fence(lead)
+            .filter(|(_, body, _)| ["Action:", "Thought:", "Final Answer:"].into_iter().any(|marker| body.trim_start().starts_with(marker)))
+        else {
+            return ReactStep::Text(lead.to_string());
+        };
+        if !trailing.trim().is_empty() {
+            return if body.trim_start().starts_with("Final Answer:") { ReactStep::Text(lead.to_string()) } else { ReactStep::Retry };
+        }
+        body.trim()
+    } else {
+        lead
+    };
+    if protocol.starts_with(['{', '[']) {
         return ReactStep::Text(text.trim().to_string());
     }
-    if let Some(pos) = text.find("Final Answer:") {
-        return ReactStep::Final(text.get(pos + "Final Answer:".len()..).unwrap_or_default().trim().to_string());
+    let action = protocol.find("Action:");
+    if let Some(pos) = protocol.find("Final Answer:").filter(|pos| action.is_none_or(|action| *pos < action)) {
+        return ReactStep::Final(protocol.get(pos + "Final Answer:".len()..).unwrap_or_default().trim().to_string());
     }
-    let Some(apos) = text.find("Action:") else { return ReactStep::Text(text.trim().to_string()) };
-    let after = text.get(apos + "Action:".len()..).unwrap_or_default();
-    let tool = after.lines().next().unwrap_or_default().trim().trim_matches('`').to_string();
-    let input = match after.find("Action Input:") {
-        Some(ipos) => {
-            let raw = after.get(ipos + "Action Input:".len()..).unwrap_or_default().trim();
-            let raw = raw.trim_start_matches("```json").trim_start_matches("```").trim();
-            extract_json_object(raw).unwrap_or_else(|| json!({}))
+    let Some(apos) = action else { return ReactStep::Text(text.trim().to_string()) };
+    let after = protocol.get(apos + "Action:".len()..).unwrap_or_default();
+    let (tool, rest) = after.split_once('\n').unwrap_or((after, ""));
+    let tool = tool.trim().trim_matches('`').to_string();
+    if tool.is_empty() {
+        return ReactStep::Text(text.trim().to_string());
+    }
+    let input = if rest.trim().is_empty() {
+        json!({})
+    } else {
+        let Some(raw) = rest.trim_start().strip_prefix("Action Input:") else { return ReactStep::Retry };
+        let raw = raw.trim();
+        let raw = if raw.starts_with("```") {
+            let Some((_, body)) = backtick_fence(raw).filter(|(language, _)| matches!(*language, "" | "json")) else { return ReactStep::Retry };
+            body
+        } else {
+            raw
+        };
+        // Parse exactly one object, so markers inside file contents stay data and anything
+        // after the input (another action, a claimed observation or a summary) requires a retry.
+        let mut values = serde_json::Deserializer::from_str(raw).into_iter::<Value>();
+        let Some(Ok(input)) = values.next() else { return ReactStep::Retry };
+        if !input.is_object() || !raw.get(values.byte_offset()..).unwrap_or_default().trim().is_empty() {
+            return ReactStep::Retry;
         }
-        None => json!({}),
+        input
     };
-    if tool.is_empty() { ReactStep::Text(text.trim().to_string()) } else { ReactStep::Action { tool, input } }
+    ReactStep::Action { tool, input }
 }
 
 /// A complete backtick fence. Its standalone closing line can be longer than its opener,
 /// but an earlier closing line means the remaining text is outside that fence.
 fn backtick_fence(text: &str) -> Option<(&str, &str)> {
+    let (language, body, trailing) = leading_backtick_fence(text)?;
+    trailing.trim().is_empty().then_some((language, body))
+}
+
+/// The first complete leading fence, keeping following text separate from its body.
+fn leading_backtick_fence(text: &str) -> Option<(&str, &str, &str)> {
     let (opening, rest) = text.trim().split_once('\n')?;
     let length = opening.bytes().take_while(|byte| *byte == b'`').count();
     if length < 3 {
@@ -590,15 +624,16 @@ fn backtick_fence(text: &str) -> Option<(&str, &str)> {
     if language.contains('`') {
         return None;
     }
-    let (body, closing) = rest.rsplit_once('\n')?;
-    let closes = |line: &str| {
-        let line = line.trim();
-        line.len() >= length && line.bytes().all(|byte| byte == b'`')
-    };
-    if !closes(closing) || body.lines().any(closes) {
-        return None;
+    let mut offset = 0usize;
+    for raw_line in rest.split_inclusive('\n') {
+        let line = raw_line.trim();
+        let end = offset.checked_add(raw_line.len())?;
+        if line.len() >= length && line.bytes().all(|byte| byte == b'`') {
+            return Some((language, rest.get(..offset)?, rest.get(end..)?));
+        }
+        offset = end;
     }
-    Some((language, body))
+    None
 }
 
 /// Accept a complete call, not a JSON object quoted somewhere in an explanation.
@@ -735,7 +770,7 @@ fn parse_markup_calls(text: &str) -> Option<(Vec<MarkupCall>, bool)> {
     let mut offset = 0usize;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") || ["Action:", "Final Answer:"].into_iter().any(|marker| line.contains(marker)) {
             return None;
         }
         if trimmed.starts_with(OPEN) {
@@ -813,37 +848,6 @@ fn not_offered_message(missing: &[&str], tools: &[ToolDef]) -> String {
     )
 }
 
-/// The first balanced `{…}` in `s`, parsed.
-fn extract_json_object(s: &str) -> Option<Value> {
-    let start = s.find('{')?;
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    for (i, c) in s.char_indices().skip_while(|(i, _)| *i < start) {
-        if in_str {
-            match (esc, c) {
-                (true, _) => esc = false,
-                (false, '\\') => esc = true,
-                (false, '"') => in_str = false,
-                _ => {}
-            }
-            continue;
-        }
-        match c {
-            '"' => in_str = true,
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return serde_json::from_str(s.get(start..=i)?).ok();
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 static REACT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Recover complete text calls as neutral tool-use blocks.
@@ -899,6 +903,11 @@ fn react_postprocess(r: &mut TurnResult, tools: &[ToolDef], react: bool) {
         return;
     }
     let step = json_call.or_else(|| react.then(|| parse_react(&text)));
+    if matches!(step, Some(ReactStep::Retry)) {
+        r.follow_up = Some("The text tool call in your previous response was not run. Send exactly one Action with one JSON object in Action Input, then wait for the real Observation. Do not add another action, observation, summary or final answer after the input.".into());
+        r.stop = StopReason::PauseTurn;
+        return;
+    }
     if let Some(ReactStep::Action { tool, input }) = step
         && (!from_json || tools.iter().any(|definition| definition.name == tool))
     {
@@ -1197,23 +1206,157 @@ mod tests {
             "```python\nprint(\"Action: look\\nAction Input: {}\")\n```",
             "```\nThis is an example.\nAction: look\nAction Input: {}\n```",
             "```\nAction: look\nAction Input: {}",
-            "```\nAction: look\nAction Input: {}\n```\nThis is only an example.",
             "```text\nAction: look\nAction Input: {}\n```not a close```",
             "```text\nAction: look\nAction Input: {}```",
             "````text\nAction: look\nAction Input: {}\n```",
-            "```text\nAction: look\nAction Input: {}\n```\nThis is only an example.\n```",
-            "```text\nAction: look\nAction Input: {}\n````\nThis is only an example.\n```",
-            "````text\nAction: look\nAction Input: {}\n````\nThis is only an example.\n````",
             "```json\n{\"name\":\"look\",\"arguments\":{}}```",
         ] {
             assert!(matches!(parse_react(text), ReactStep::Text(_)), "{text}");
+        }
+        for text in [
+            "```\nAction: look\nAction Input: {}\n```\nThis is only an example.",
+            "```text\nAction: look\nAction Input: {}\n```\nThis is only an example.\n```",
+            "```text\nAction: look\nAction Input: {}\n````\nThis is only an example.\n```",
+            "````text\nAction: look\nAction Input: {}\n````\nThis is only an example.\n````",
+        ] {
+            assert_eq!(parse_react(text), ReactStep::Retry, "{text}");
+        }
+    }
+
+    #[test]
+    fn react_extra_actions_are_retried_before_any_tool_runs() {
+        use crate::agent::tests::{Scripted, turn};
+        use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+        use crate::{AgentEvent, Conversation};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct TextReplies(Scripted);
+        impl ChatModel for TextReplies {
+            fn turn(&mut self, req: &TurnRequest<'_>, delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
+                let mut result = self.0.turn(req, delta, stop)?;
+                react_postprocess(&mut result, req.tools, true);
+                Ok(result)
+            }
+            fn model(&self) -> String {
+                "scripted".into()
+            }
+        }
+        let first = "Action: core_unknown_add\nAction Input: {\"question\":\"First question\"}";
+        let second = "Action: core_unknown_add\nAction Input: {\"question\":\"Second question\"}";
+        let seen = Arc::default();
+        let replies = [format!("{first}\n{second}"), first.into(), second.into(), "Final Answer: Both questions are recorded.".into()];
+        let scripted =
+            Scripted { turns: replies.into_iter().map(|text| turn(vec![Block::Text { text }], StopReason::EndTurn)).collect(), seen: Arc::clone(&seen) };
+        let engine = Arc::new(craft_anything_engine::Engine::new(craft_anything_engine::testing::session()));
+        let slot = ModelSlot { name: "Scripted".into(), model: Box::new(TextReplies(scripted)), local: false, effort: None, max_turns: 5, context_tokens: 0 };
+        let mut conversation = ApiConversation::start(Arc::new(EngineHost(engine.clone())), vec![slot], LoopConfig::default()).unwrap();
+        conversation.send("Record both questions, waiting for each real result.");
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            events.extend(conversation.poll());
+            if matches!(events.last(), Some(AgentEvent::TurnDone { .. })) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone { .. })), "{events:?}");
+        let completed = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolFinished { tool, ok, .. } if tool == "core_unknown_add" => Some(*ok),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(completed, [true, true], "the invalid batch must not execute its first action: {events:?}");
+        let session = engine.session();
+        let mut questions = session.unknowns().map(|u| u.question.as_str()).collect::<Vec<_>>();
+        questions.sort_unstable();
+        assert_eq!(questions, ["First question", "Second question"]);
+        drop(session);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        let correction = seen[1].last().unwrap();
+        assert!(correction.text().contains("not run") && correction.text().contains("one"));
+        assert!(correction.blocks.iter().all(|b| matches!(b, Block::Text { .. })), "an unexecuted action has no tool result");
+        for request in &seen[2..] {
+            assert!(request.last().unwrap().blocks.iter().any(|b| matches!(b, Block::ToolResult { is_error: false, .. })));
+        }
+    }
+
+    #[test]
+    fn react_trailing_actions_and_claimed_observations_never_execute_a_partial_reply() {
+        let action = "Action: write\nAction Input: {\"path\":\"app/main.txt\",\"content\":\"before\"}";
+        for after in [
+            "Action: write\nAction Input: {\"path\":\"app/main.txt\",\"content\":\"after\"}",
+            "Observation: The file was written successfully.",
+            "Final Answer: The file was written successfully.",
+        ] {
+            let mut result = TurnResult {
+                message: Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: format!("{action}\n{after}") }] },
+                stop: StopReason::EndTurn,
+                usage: Usage::default(),
+                model: "scripted".into(),
+                follow_up: None,
+            };
+            let tool = ToolDef { name: "write".into(), description: String::new(), schema: json!({"type":"object"}) };
+            react_postprocess(&mut result, &[tool], true);
+            assert!(result.message.tool_uses().is_empty(), "{after}: nothing in an invalid reply may run");
+            assert_eq!(result.stop, StopReason::PauseTurn, "{after}");
+            assert!(result.follow_up.as_deref().is_some_and(|s| s.contains("not run")), "{after}");
+        }
+    }
+
+    #[test]
+    fn react_mixed_or_fenced_trailing_actions_request_a_retry() {
+        let action = "Action: write\nAction Input: {\"path\":\"app/main.txt\"}";
+        for text in [
+            format!("```text\n{action}\n```\nFinal Answer: File written."),
+            format!("```text\n{action}\n```\n```text\n{action}\n```"),
+            format!("{action}\n<tool_call>\n<function=write>\n<parameter=path>\napp/other.txt\n</parameter>\n</function>\n</tool_call>"),
+            format!("Thought: ready. {action}\n<tool_call>\n<function=write>\n<parameter=path>\napp/other.txt\n</parameter>\n</function>\n</tool_call>"),
+        ] {
+            let mut result = TurnResult {
+                message: Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] },
+                stop: StopReason::EndTurn,
+                usage: Usage::default(),
+                model: "scripted".into(),
+                follow_up: None,
+            };
+            let tool = ToolDef { name: "write".into(), description: String::new(), schema: json!({"type":"object"}) };
+            react_postprocess(&mut result, &[tool], true);
+            assert!(result.message.tool_uses().is_empty(), "{text}");
+            assert_eq!(result.stop, StopReason::PauseTurn, "{text}");
+            assert!(result.follow_up.as_deref().is_some_and(|s| s.contains("not run")), "{text}");
+        }
+    }
+
+    #[test]
+    fn react_protocol_words_inside_file_content_are_only_arguments() {
+        let input = json!({"path":"app/notes.txt","content":"Action: example\nAction Input: {}\nObservation: example\nFinal Answer: example"});
+        let action = format!("Action: write\nAction Input: {input}");
+        for text in [action.clone(), format!("```text\n{action}\n```"), format!("Action: write\nAction Input: ```json\n{input}\n```")] {
+            let mut result = TurnResult {
+                message: Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.clone() }] },
+                stop: StopReason::EndTurn,
+                usage: Usage::default(),
+                model: "scripted".into(),
+                follow_up: None,
+            };
+            let tool = ToolDef { name: "write".into(), description: String::new(), schema: json!({"type":"object"}) };
+            react_postprocess(&mut result, &[tool], true);
+            assert_eq!(result.stop, StopReason::ToolUse, "{text}");
+            let uses = result.message.tool_uses();
+            assert_eq!(uses.len(), 1, "{text}");
+            assert_eq!(uses[0].2, input, "{text}");
         }
     }
 
     #[test]
     fn react_parsing() {
         assert_eq!(
-            parse_react("Thought: look\nAction: core_session_show\nAction Input: {\"a\": \"}\"}\nmore"),
+            parse_react("Thought: look\nAction: core_session_show\nAction Input: {\"a\": \"}\"}"),
             ReactStep::Action { tool: "core_session_show".into(), input: json!({"a": "}"}) }
         );
         assert_eq!(parse_react("Action: core_targets_list\n"), ReactStep::Action { tool: "core_targets_list".into(), input: json!({}) });

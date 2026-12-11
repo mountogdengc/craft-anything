@@ -1513,7 +1513,11 @@ fn json_text_recovery_preserves_non_actions_and_stop_reasons() {
             ("```json\n{\"name\":\"look\",\"arguments\":{}}```", "stop", StopReason::EndTurn),
             ("```text\nAction: look\nAction Input: {}```", "stop", StopReason::EndTurn),
             ("````text\nAction: look\nAction Input: {}\n```", "stop", StopReason::EndTurn),
-            ("```text\nAction: look\nAction Input: {}\n```\nThis is only an example.\n```", "stop", StopReason::EndTurn),
+            (
+                "```text\nAction: look\nAction Input: {}\n```\nThis is only an example.\n```",
+                "stop",
+                if react { StopReason::PauseTurn } else { StopReason::EndTurn },
+            ),
         ] {
             let reply = chat_sse(&[json!({"choices":[{"delta":{"content":text},"finish_reason":finish}]})]);
             let (url, _seen) = mock(vec![(200, "text/event-stream", reply)]);
@@ -1522,6 +1526,7 @@ fn json_text_recovery_preserves_non_actions_and_stop_reasons() {
             let result = model.turn(&request, &mut |_| {}, &Stop::default()).unwrap();
             assert!(result.message.tool_uses().is_empty(), "{result:?}");
             assert_eq!(result.stop, expected, "{text}");
+            assert_eq!(result.follow_up.is_some(), expected == StopReason::PauseTurn, "{text}");
         }
     }
     let call = r#"{"name":"look","arguments":{}}"#;
