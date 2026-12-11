@@ -4,7 +4,7 @@
 
 use crate::inbox::{Inbox, Request};
 use crate::workspace::{CheckResult, Status, Step, Workspace};
-use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_evidence::ToolError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -209,20 +209,86 @@ pub fn history(ws: &Workspace) -> Vec<FeedItem> {
 /// Write the feed into the project folder (only one that exists; never creates one). A feed
 /// saved by a newer Craft Anything is never written over (docs/file-formats.md).
 pub fn save(root: &Path, feed: &[FeedItem]) -> Result<(), ToolError> {
+    save_waiting(root, feed, std::time::Duration::ZERO)
+}
+
+/// A worker may wait briefly for another writer; foreground clients use `save` instead.
+pub fn save_background(root: &Path, feed: &[FeedItem]) -> Result<(), ToolError> {
+    save_waiting(root, feed, std::time::Duration::from_secs(2))
+}
+
+fn save_waiting(root: &Path, feed: &[FeedItem], wait: std::time::Duration) -> Result<(), ToolError> {
     if !root.is_dir() {
         return Ok(());
     }
-    let newer = std::fs::read(root.join(FEED_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.get("version").and_then(Value::as_u64))
-        .is_some_and(|v| v > u64::from(FEED_VERSION));
-    if newer {
-        return Err(ToolError::new(ErrorCode::NotSupported, "This project's conversation was saved by a newer Craft Anything, so it isn't changed.")
+    let _guard = crate::inbox::lock_record(root, "feed.lock", wait)?;
+    let mut items = feed.to_vec();
+    let mut errors: HashSet<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            FeedItem::Error { message, remediation, log } => Some((message.clone(), remediation.clone(), log.clone())),
+            _ => None,
+        })
+        .collect();
+    if let Some(previous) = saved_items(root)? {
+        for item in previous {
+            match item {
+                FeedItem::Ask { request, answer: Some(answer) } => answered(&mut items, &request.id, &answer),
+                FeedItem::Error { message, remediation, log } if errors.insert((message.clone(), remediation.clone(), log.clone())) => {
+                    let error = FeedItem::Error { message, remediation, log };
+                    let at = items.len().saturating_sub(1);
+                    items.insert(at, error);
+                }
+                _ => {}
+            }
+        }
+    }
+    write_feed(root, items)
+}
+
+/// Read without projection: live streaming state is retained while another writer appends.
+fn saved_items(root: &Path) -> Result<Option<Vec<FeedItem>>, ToolError> {
+    let path = root.join(FEED_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(ToolError::io(path.display(), error)),
+    };
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| ToolError::invalid("The saved conversation is damaged; nothing was written."))?;
+    if value.get("version").and_then(Value::as_u64).is_some_and(|v| v > u64::from(FEED_VERSION)) {
+        return Err(ToolError::unsupported("This project's conversation was saved by a newer Craft Anything, so it isn't changed.")
             .with_remediation("Update Craft Anything to keep its conversation up to date."));
     }
-    let json = serde_json::to_vec(&Saved { version: FEED_VERSION, items: feed.to_vec() }).map_err(|e| ToolError::internal(e.to_string()))?;
+    serde_json::from_slice::<Saved>(&bytes)
+        .map(|saved| saved.items)
+        .or_else(|_| serde_json::from_slice::<Vec<FeedItem>>(&bytes))
+        .map(Some)
+        .map_err(|_| ToolError::invalid("The saved conversation is unreadable; nothing was written."))
+}
+
+fn write_feed(root: &Path, items: Vec<FeedItem>) -> Result<(), ToolError> {
+    let json = serde_json::to_vec(&Saved { version: FEED_VERSION, items }).map_err(|e| ToolError::internal(e.to_string()))?;
     crate::project::write_atomic(&root.join(FEED_FILE), &json)
+}
+
+/// A one-time approval stands when remembering it fails; retain a visible explanation.
+/// This updates the saved conversation; the live snapshot sees it on its next reload.
+pub fn note_approval_not_saved(ws: &Workspace, error: &ToolError) {
+    let outcome = (|| {
+        let _guard = crate::inbox::lock_record(&ws.root, "feed.lock", std::time::Duration::from_secs(2))?;
+        let mut items = saved_items(&ws.root)?.unwrap_or_else(|| history(ws));
+        let notice = FeedItem::Error {
+            message: "The action was allowed this time, but \"always for this project\" couldn't be saved.".into(),
+            remediation: Some(format!("It will be asked again next time. {}", error.remediation.as_deref().unwrap_or(&error.message))),
+            log: None,
+        };
+        let at = if matches!(items.last(), Some(FeedItem::Agent { streaming: true, .. })) { items.len().saturating_sub(1) } else { items.len() };
+        items.insert(at, notice);
+        write_feed(&ws.root, items)
+    })();
+    if let Err(error) = outcome {
+        log::warn!("Couldn't report an unsaved approval: {}", error.message);
+    }
 }
 
 /// Record an answer given while no run is going (straight into the saved feed). `request` is the
@@ -239,6 +305,53 @@ pub fn record_answer(ws: &Workspace, request: &Request, shown: &str) -> Result<(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_approval_notice_waits_for_a_background_feed_writer() {
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "kept", "x", TargetRef::None).unwrap();
+        let held = crate::inbox::lock_record(&ws.root, "feed.lock", std::time::Duration::ZERO).unwrap();
+        let copy = ws.clone();
+        let (done, received) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            note_approval_not_saved(&copy, &ToolError::invalid("manifest was busy"));
+            let _ = done.send(());
+        });
+        let early = received.recv_timeout(std::time::Duration::from_millis(100));
+        drop(held);
+        writer.join().unwrap();
+        assert!(early.is_err(), "a background notice must retry transient contention");
+        assert!(load(&ws).iter().any(|item| matches!(item, FeedItem::Error { message, .. } if message.contains("couldn't be saved"))));
+    }
+
+    #[test]
+    fn a_busy_feed_lock_never_waits_on_a_foreground_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "kept", "x", TargetRef::None).unwrap();
+        let held = crate::inbox::lock_record(&ws.root, "feed.lock", std::time::Duration::ZERO).unwrap();
+        let started = std::time::Instant::now();
+        assert!(save(&ws.root, &[]).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        drop(held);
+        save(&ws.root, &[]).unwrap();
+    }
+
+    #[test]
+    fn a_stale_feed_save_keeps_an_approval_failure_notice() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "notes", "Keep notes", TargetRef::None).unwrap();
+        let live = vec![FeedItem::Agent { text: "Still working".into(), streaming: true }];
+        save(&ws.root, &live).unwrap();
+        let notice = FeedItem::Error { message: "Approval was not remembered".into(), remediation: Some("Try again".into()), log: None };
+        let mut newer = live.clone();
+        newer.push(notice.clone());
+        save(&ws.root, &newer).unwrap();
+        save(&ws.root, &live).unwrap();
+        let saved = load(&ws);
+        assert!(saved.contains(&notice), "a live snapshot must not erase the notice");
+        assert!(matches!(saved.last(), Some(FeedItem::Agent { .. })), "keep streaming text at the tail");
+    }
     use super::*;
     use crate::inbox::RequestKind;
     use crate::workspace::TargetRef;

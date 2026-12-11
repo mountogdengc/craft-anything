@@ -256,27 +256,30 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
                 ui.label(RichText::new(format!("{} {}", tr("Commands:"), crate::slash::names())).size(theme::CAPTION).color(t.text_faint));
             }
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if let Some(tip) = b.attach
-                    && icons::button(ui, "paperclip", 30.0, false, tip).clicked()
-                {
-                    out.attach = true;
+            // Reserve the right-hand controls before sizing the hint. A long hint must not
+            // push Send or Pause outside a narrow/high-zoom composer viewport.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if b.send {
+                    let ready = !text.trim().is_empty();
+                    if send_button(ui, ready).clicked() && ready {
+                        out.send = true;
+                    }
                 }
-                ui.label(RichText::new(tr("Enter to send · Shift+Enter for a new line")).size(theme::CAPTION).color(t.text_faint));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if b.send {
-                        let ready = !text.trim().is_empty();
-                        if send_button(ui, ready).clicked() && ready {
-                            out.send = true;
-                        }
+                // Named, not a bare icon: the hint says "press Pause", so the button says Pause.
+                if let Some(name) = b.stop_button {
+                    let label = if b.stopping { "Pausing…" } else { name };
+                    if widgets::secondary(ui, Some("circle-stop"), label).clicked() && !b.stopping {
+                        out.stop = true;
                     }
-                    // Named, not a bare icon: the hint says "press Pause", so the button says Pause.
-                    if let Some(name) = b.stop_button {
-                        let label = if b.stopping { "Pausing…" } else { name };
-                        if widgets::secondary(ui, Some("circle-stop"), label).clicked() && !b.stopping {
-                            out.stop = true;
-                        }
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if let Some(tip) = b.attach
+                        && icons::button(ui, "paperclip", 30.0, false, tip).clicked()
+                    {
+                        out.attach = true;
                     }
+                    let hint = tr("Enter to send · Shift+Enter for a new line");
+                    ui.add(egui::Label::new(RichText::new(&hint).size(theme::CAPTION).color(t.text_faint)).truncate()).on_hover_text(hint);
                 });
             });
         })

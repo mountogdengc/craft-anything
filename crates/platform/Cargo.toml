@@ -31,7 +31,7 @@ xcap = "0.9"
 objc2-core-graphics = "0.3"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["signal", "process"] }
+nix = { version = "0.31", default-features = false, features = ["signal", "process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
 # Only for the creation-flags type process-wrap takes (already in the tree through it).

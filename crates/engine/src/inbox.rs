@@ -13,6 +13,53 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Create only the reserved inbox, refusing a linked or non-directory record folder.
+pub(crate) fn ensure_dir(root: &Path) -> Result<PathBuf, ToolError> {
+    let inbox = root.join("inbox");
+    let mut directory = std::fs::DirBuilder::new();
+    directory.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        directory.mode(0o700);
+    }
+    // `inbox` was already reserved in older projects. Create only this record directory: a
+    // missing project root must remain missing, and a linked inbox must not be followed.
+    match directory.create(&inbox) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(ToolError::io(inbox.display(), error)),
+    }
+    let metadata = std::fs::symlink_metadata(&inbox).map_err(|error| ToolError::io(inbox.display(), error))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(ToolError::invalid("This project's inbox isn't a regular directory.")
+            .with_remediation("Move it out of the way and try again; Craft Anything won't write through a link."));
+    }
+    Ok(inbox)
+}
+
+/// Hold a reserved record's stable file identity across its entire read-modify-write.
+pub(crate) fn lock_record(root: &Path, name: &str, wait: Duration) -> Result<craft_anything_platform::fs::LockFile, ToolError> {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')) || name.starts_with('.') {
+        return Err(ToolError::invalid("A record lock needs a reserved file name."));
+    }
+    let directory = ensure_dir(root)?;
+    let path = directory.join(name);
+    let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => std::thread::sleep(Duration::from_millis(5)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ToolError::new(craft_anything_evidence::ErrorCode::TimedOut, "Another writer is saving this project's records.")
+                    .with_remediation("Try again in a moment. Your change wasn't saved."));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+}
+
 /// The session's inbox folder (kept in `Session::ext`). Set by `mcp --inbox <dir>` or by the
 /// workflow that runs the in-process agent.
 #[derive(Debug, Clone)]

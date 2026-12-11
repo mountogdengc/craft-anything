@@ -54,6 +54,7 @@ impl StandIns {
                 tx,
                 feed: feed.clone(),
             });
+            let snapshot = Mutex::new(feed.lock().unwrap_or_else(PoisonError::into_inner).items().to_vec());
             let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
             Ok(RebuildRun {
                 activity,
@@ -64,6 +65,7 @@ impl StandIns {
                 preview: Arc::default(),
                 notes: Arc::default(),
                 clean_room,
+                snapshot,
                 feed,
                 root: ws.root.clone(),
                 started: std::time::Instant::now(),

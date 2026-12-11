@@ -626,12 +626,26 @@ even when the destination name is valid. Keep the temporary file in the destinat
 but exclude the destination component before creating a candidate, including case and trailing
 dot/space aliases. Probe a supported long name in tests instead of assuming a fixed filename limit.
 
+**A row's first measured height is not always settled.** Offscreen conversation caching reused
+an early height and equal-length text identities; switching back to full rendering for keyboard
+navigation shifted the rows. Cache only two consistent measurements, identify content rather
+than its byte length, and compare row positions with caching disabled. Bound composer content
+inside its actual scroll viewport, including scrollbar width. Reserve Send/Pause before the
+shortcut hint; an unbounded hint can push the controls outside a narrow prompt box.
+
+**A bounded file wait still freezes the interface.** Adding two-second persistence locks also
+made existing UI mutex reads and queued-failure writes wait. Keep retries on workers, use
+nonwaiting feed snapshots/answers in foreground clients, preserve queued events and optimistic
+answers, and refuse delayed failure status writes after a newer manifest supersedes them.
+
 **Two writers to one file.** The app and the rebuild run both wrote `feed.json`. Give each persisted
 file one owner; when another writer is unavoidable (an answer given from the CLI while a run is
 going), merge what's on disk before saving instead of overwriting it.
 The same happened in `craft.json`: a run saved from the copy it started with and undid a budget
 the person raised meanwhile (and any "always allow" answer). Fields the person owns change only
-through `Workspace::set_person`; `save` keeps them as they are on disk.
+through `Workspace::set_person`; `save` keeps them as they are on disk. Hold a stable
+cross-process lock from reread through atomic write; never treat an unreadable existing manifest
+as a new project. A directory handle must keep a raced link from redirecting the lock entry.
 And again inside one process: the engine had its own `write_atomic` whose temp file was named
 by process only, so two threads saving `craft.json` wrote the same temp file and one rename found
 it gone (#273). There is one atomic writer, `craft_anything_platform::fs::write_atomic`; don't
