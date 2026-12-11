@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static DEEP_REFUSAL_SAID: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Parser)]
 #[command(name = "craft-anything-cli", version, about = "Craft Anything on the command line: every tool, the MCP server, setup and doctor.")]
@@ -208,7 +209,11 @@ fn usage(msg: &str) -> u8 {
 pub fn make_engine(project: Option<&Path>, deep_for_run: Option<bool>) -> Result<Arc<Engine>, ToolError> {
     craft_anything_platform::sync::start_watchdog(craft_anything_engine::settings::config_dir().join("logs"));
     let mut session = Session::new(Settings::load());
-    session.deep_for_run = deep_for_run;
+    let mode = craft_anything_engine::cli_run_mode(std::env::var_os(craft_anything_engine::AGENT_ENV).as_deref(), deep_for_run);
+    if mode.deep_refused && !DEEP_REFUSAL_SAID.swap(true, Ordering::SeqCst) {
+        eprintln!("craft-anything-cli: --deep is ignored for an agent command in a Clean room run. The person can start a Deep run in the app.");
+    }
+    session.deep_for_run = mode.deep_for_run;
     if let Some(dir) = project {
         session.open_project(open_or_create_project(dir)?)?;
     }

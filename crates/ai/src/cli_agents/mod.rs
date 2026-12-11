@@ -728,7 +728,8 @@ fn acp_for(spec: &CliSpec) -> Option<AcpConversation> {
             .with_session_config(session_config)
             .with_preamble(preamble)
             .with_logs(spec.logs.clone())
-            .with_auth(auth),
+            .with_auth(auth)
+            .with_deep(spec.deep),
     )
 }
 
@@ -846,7 +847,7 @@ impl CliConversation {
 
 /// The environment an agent program runs with: Claude Code's limits raised for a long build, and
 /// the effort it thinks with. Other agents ignore these names.
-fn agent_env(builder: bool, effort: Option<crate::model::Effort>) -> Vec<(&'static str, String)> {
+fn agent_env(builder: bool, deep: bool, effort: Option<crate::model::Effort>) -> Vec<(&'static str, String)> {
     let (tool, shell) = if builder { (24 * 3600, 8 * 3600) } else { (40 * 60, 10 * 60) };
     let ms = |secs: u64| (secs * 1000).to_string();
     vec![
@@ -861,7 +862,7 @@ fn agent_env(builder: bool, effort: Option<crate::model::Effort>) -> Vec<(&'stat
         // `--effort`: it ranks highest, and an older Claude Code that doesn't know it ignores it.
         ("CLAUDE_CODE_EFFORT_LEVEL", crate::prompt::choose_effort(effort).as_str().into()),
         // Our own CLI, started from inside the agent, calls tools as an agent (not the person).
-        (craft_anything_engine::AGENT_ENV, "1".into()),
+        (craft_anything_engine::AGENT_ENV, craft_anything_engine::agent_env_value(deep).into()),
     ]
 }
 
@@ -1000,7 +1001,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     // raised to match, so nothing cuts a long clone short (its defaults stop a quiet tool call at
     // 30 minutes and a background build at 10).
     let (turn, quiet) = if builder { (24 * 3600, 8 * 3600) } else { (30 * 60, 15 * 60) };
-    let mut env = agent_env(builder, spec.options.effort);
+    let mut env = agent_env(builder, spec.deep, spec.options.effort);
     let tool_env = match &remote {
         None => adapter.mcp_env(&mcp),
         Some(host) => adapter.remote_tool_server(host, &mcp),
@@ -1363,6 +1364,20 @@ impl Drop for CliConversation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boundary_agent_mode_is_carried_locally_and_over_ssh() {
+        for builder in [false, true] {
+            for deep in [false, true] {
+                let env = agent_env(builder, deep, None);
+                let marker = env.iter().find(|(key, _)| *key == craft_anything_engine::AGENT_ENV).unwrap().1.clone();
+                let mode = craft_anything_engine::cli_run_mode(Some(std::ffi::OsStr::new(&marker)), Some(true));
+                assert_eq!(mode.deep_for_run, Some(deep));
+                let remote = remote_command("agent", Vec::new(), &env);
+                assert!(remote.contains(&format!("CRAFT_ANYTHING_AGENT={marker} ")));
+            }
+        }
+    }
+
     use super::*;
 
     /// #721: Codex's desktop app keeps its CLI in `bin/<build>/codex.exe` and moves it on every
@@ -1584,13 +1599,13 @@ mod tests {
     /// Code's raised limits) go in the remote command itself.
     #[test]
     fn an_agent_over_ssh_gets_its_effort_on_the_other_computer() {
-        let env = agent_env(true, Some(crate::model::Effort::Max));
+        let env = agent_env(true, false, Some(crate::model::Effort::Max));
         assert!(env.contains(&("CLAUDE_CODE_EFFORT_LEVEL", "max".to_string())));
         assert!(env.contains(&("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0".to_string())));
         let line = remote_command("claude", vec!["-p".into(), "it's".into()], &env);
         assert!(line.starts_with("env ") && line.contains(" CLAUDE_CODE_EFFORT_LEVEL=max ") && line.ends_with(" claude -p 'it'\\''s'"), "{line}");
         assert_eq!(crate::ssh::ssh_line_args("box", line.clone()).pop(), Some(line));
-        assert!(agent_env(false, None).contains(&("CLAUDE_CODE_EFFORT_LEVEL", "high".to_string())), "high unless chosen");
+        assert!(agent_env(false, false, None).contains(&("CLAUDE_CODE_EFFORT_LEVEL", "high".to_string())), "high unless chosen");
     }
 
     /// A folder under `~/` is in the other computer's home: its shell expands it, which it won't
@@ -3070,7 +3085,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
             }
         }
         for builder in [false, true] {
-            let ours: Vec<&str> = agent_env(builder, None).iter().map(|(name, _)| *name).filter(|name| name.starts_with("CRAFT_")).collect();
+            let ours: Vec<&str> = agent_env(builder, false, None).iter().map(|(name, _)| *name).filter(|name| name.starts_with("CRAFT_")).collect();
             assert_eq!(ours, [craft_anything_engine::AGENT_ENV]);
         }
     }

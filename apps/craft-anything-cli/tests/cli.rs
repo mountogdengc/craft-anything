@@ -377,3 +377,90 @@ fn mcp_restricted_mode_cli() {
     let err_obj: Value = serde_json::from_str(call_res["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(err_obj["error"]["message"].as_str().unwrap().contains("turned off in restricted mode"));
 }
+
+#[test]
+fn an_agent_cli_cannot_escape_clean_room_or_raise_its_asset_budget() {
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let config = tempfile::tempdir().unwrap();
+    std::fs::write(config.path().join("config.toml"), "version = 3\ndeep_mode = true\n").unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(project.path(), "Game", "x", TargetRef::None).unwrap();
+    for marker in ["clean-room", "1", ""] {
+        let out = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+            .args(["--deep", "core-session-show", "--format", "json"])
+            .env("CRAFT_ANYTHING_CONFIG_DIR", config.path())
+            .env("CRAFT_ANYTHING_AGENT", marker)
+            .timeout(Duration::from_secs(30))
+            .run()
+            .unwrap();
+        assert!(out.success, "{out:?}");
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["result"]["clean_room"], true, "{marker:?}: {value}");
+        let out = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+            .args(["project-assets-budget", "--project", ws.root.to_str().unwrap(), "--budget-usd", "15", "--format", "json"])
+            .env("CRAFT_ANYTHING_CONFIG_DIR", config.path())
+            .env("CRAFT_ANYTHING_AGENT", marker)
+            .timeout(Duration::from_secs(30))
+            .run()
+            .unwrap();
+        assert!(!out.success, "an agent raised the budget: {marker:?}");
+    }
+    assert_eq!(Workspace::open(&ws.root).unwrap().manifest.asset_budget_usd, 5.0);
+    for marker in [None, Some("deep")] {
+        let mut process = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+            .args(["core-session-show", "--format", "json"])
+            .env("CRAFT_ANYTHING_CONFIG_DIR", config.path())
+            .timeout(Duration::from_secs(30));
+        process = match marker {
+            Some(value) => process.env("CRAFT_ANYTHING_AGENT", value),
+            None => process.env_remove("CRAFT_ANYTHING_AGENT"),
+        };
+        let out = process.run().unwrap();
+        assert!(out.success, "{out:?}");
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["result"]["clean_room"], false, "the human or an explicit Deep run keeps Deep mode: {value}");
+    }
+}
+
+#[test]
+fn boundary_rebuild_cli_does_not_enable_paid_assets_for_an_agent() {
+    use craft_anything_engine::workspace::Workspace;
+    for (marker, expected) in [(None, true), (Some("clean-room"), false), (Some("deep"), false)] {
+        let config = tempfile::tempdir().unwrap();
+        let projects = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("config.toml"),
+            "version=3\n[[ai.backends]]\nname=\"Local\"\nkind=\"openrouter\"\nmodel=\"stand-in\"\nenabled=true\n",
+        )
+        .unwrap();
+        let mut process = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+            .args([
+                "rebuild",
+                "-",
+                "A snake game",
+                "--projects-dir",
+                projects.path().to_str().unwrap(),
+                "--generate-assets",
+                "--backend",
+                "Local",
+                "--rounds",
+                "0",
+                "--unattended",
+            ])
+            .env("CRAFT_ANYTHING_CONFIG_DIR", config.path())
+            .env("CRAFT_ANYTHING_NO_KEYCHAIN", "1")
+            .env_remove("OPENROUTER_API_KEY")
+            .timeout(Duration::from_secs(30));
+        process = match marker {
+            Some(value) => process.env("CRAFT_ANYTHING_AGENT", value),
+            None => process.env_remove("CRAFT_ANYTHING_AGENT"),
+        };
+        // No saved or environment key: startup ends before any provider request or worker turn.
+        let out = process.run().unwrap();
+        assert!(!out.success);
+        assert!(String::from_utf8_lossy(&out.stderr).to_ascii_lowercase().contains("key"), "{out:?}");
+        let saved = Workspace::list(projects.path());
+        assert_eq!(saved.len(), 1, "{out:?}");
+        assert_eq!(saved[0].manifest.generate_assets, expected, "{marker:?}: {out:?}");
+    }
+}

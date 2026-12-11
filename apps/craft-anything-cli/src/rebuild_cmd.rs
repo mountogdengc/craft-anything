@@ -126,7 +126,14 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                 (None, Some(d)) => Place::In(d),
                 (None, None) => Place::Projects,
             };
-            let ws = rebuild::project::new_project(&settings, &a.target, &a.request, place, a.build_with.as_deref(), a.generate_assets, a.backend.as_deref())?;
+            let agent = std::env::var_os(craft_anything_engine::AGENT_ENV).is_some();
+            if agent && a.generate_assets {
+                eprintln!(
+                    "craft-anything-cli: --generate-assets is ignored for an agent command; only the person can enable generated assets. The new project starts with them off."
+                );
+            }
+            let generate_assets = a.generate_assets && !agent;
+            let ws = rebuild::project::new_project(&settings, &a.target, &a.request, place, a.build_with.as_deref(), generate_assets, a.backend.as_deref())?;
             if folder.is_some() {
                 engine.session().remember_project(&ws.root)?;
             }
@@ -192,8 +199,11 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                 }
                 RunEvent::Ask(r) => {
                     end_line(&mut line_open);
-                    let answer = if a.unattended { auto_answer(&r) } else { prompt_answer(&r) };
-                    run.answer(&r.id, &answer)?;
+                    if let Some(answer) = answer_request(crate::caller(), &r, a.unattended, prompt_answer) {
+                        run.answer(&r.id, &answer)?;
+                    } else {
+                        println!("Approval {} waits for the person in the app or another CLI. This agent command cannot answer it.", r.id);
+                    }
                 }
                 RunEvent::Checked(c) => {
                     end_line(&mut line_open);
@@ -233,6 +243,13 @@ fn end_line(open: &mut bool) {
         println!();
         *open = false;
     }
+}
+
+fn answer_request(caller: craft_anything_engine::Caller, request: &Request, unattended: bool, prompt: impl FnOnce(&Request) -> Answer) -> Option<Answer> {
+    if !request.answerable_by(caller) {
+        return None;
+    }
+    Some(if unattended { auto_answer(request) } else { prompt(request) })
 }
 
 fn auto_answer(r: &Request) -> Answer {
@@ -281,6 +298,40 @@ fn prompt_answer(r: &Request) -> Answer {
             let _ = std::io::stdout().flush();
             let line = read_line().to_lowercase();
             Answer { allow: Some(line.starts_with('y') || line.starts_with('a')), always: line.starts_with('a'), ..Default::default() }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_anything_engine::Caller;
+
+    #[test]
+    fn review_agent_rebuilds_leave_approvals_for_the_person() {
+        for caller in [Caller::Agent, Caller::Mcp, Caller::Cli, Caller::Ui] {
+            for unattended in [false, true] {
+                for kind in [RequestKind::Approval, RequestKind::Question] {
+                    let request = Request {
+                        id: "waiting-1".into(),
+                        kind,
+                        title: "Choose".into(),
+                        detail: String::new(),
+                        choices: vec!["Blue".into()],
+                        allow_text: true,
+                        action: None,
+                        created_ms: 0,
+                    };
+                    let prompted = std::cell::Cell::new(false);
+                    let answer = answer_request(caller, &request, unattended, |_| {
+                        prompted.set(true);
+                        Answer { allow: Some(true), always: true, ..Default::default() }
+                    });
+                    let forbidden = matches!(caller, Caller::Agent | Caller::Mcp) && kind == RequestKind::Approval;
+                    assert_eq!(answer.is_none(), forbidden, "{caller:?} {kind:?} unattended={unattended}");
+                    assert_eq!(prompted.get(), !forbidden && !unattended);
+                }
+            }
         }
     }
 }

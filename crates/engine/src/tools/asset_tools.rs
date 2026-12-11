@@ -9,7 +9,7 @@
 use crate::inbox::Inbox;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use crate::tools::interaction_tools::{Verdict, ask_approval, inbox, inside, resolve, workspace_of};
-use crate::workspace::{AssetRecord, Workspace};
+use crate::workspace::{AssetRecord, OWN_NAMES, Workspace, real_path, really_inside};
 use craft_anything_engines::assets::{AssetProvider, AssetProviders, AssetRequest, Catalogue, Generated, Shape, about_usd, fal, usd};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use schemars::JsonSchema;
@@ -162,14 +162,66 @@ impl Job {
 /// Where to save inside app/: (full path, path relative to app/). `ext` is the required extension.
 fn save_path(ws: &Workspace, save_as: &str, ext: &str) -> Result<(PathBuf, String), ToolError> {
     let app = ws.app_dir();
-    // Paths given from the workspace ("app/Assets/x.glb") mean the same place.
+    // Only user input accepts an app/ hint; resolved paths are never parsed as hints again.
     let rel = save_as.trim().trim_start_matches("./").trim_start_matches("app/").trim_start_matches("app\\");
-    let path = resolve(&app, rel).filter(|p| inside(&app, p) && *p != app).ok_or_else(|| ToolError::invalid("save_as must be a file path inside app/"))?;
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+    let path = resolve(&app, rel).ok_or_else(|| ToolError::invalid("save_as must be a file path inside app/"))?;
+    validate_asset_path(ws, &path, ext)?;
+    let shown = path.strip_prefix(&app).unwrap_or(&path).display().to_string();
+    #[cfg(windows)]
+    let shown = shown.replace('\\', "/");
+    Ok((path, shown))
+}
+
+/// Recheck the resolved destination, preserving its identity across a slow provider call.
+fn validate_asset_path(ws: &Workspace, path: &Path, ext: &str) -> Result<(), ToolError> {
+    let app = ws.app_dir();
+    if !inside(&app, path) || path == app {
+        return Err(ToolError::invalid("save_as must be a file path inside app/"));
+    }
+    let short_name = |part: &str| part.split('~').skip(1).any(|after| after.starts_with(|c: char| c.is_ascii_digit()));
+    let mut parts = path.strip_prefix(&app).unwrap_or(path).components();
+    if parts.any(|component| {
+        let part = component.as_os_str().to_string_lossy();
+        part.ends_with(['.', ' ']) || part.contains(':') || short_name(&part)
+    }) {
+        return Err(ToolError::invalid(
+            "save_as must use plain names: no part may end in a dot or space, contain ':' or look like a short name such as NAME~1",
+        ));
+    }
+    if !really_inside(&app, path) || !really_inside(&ws.root, &app) {
+        return Err(ToolError::invalid("save_as leads outside app/ through a link; save it somewhere else inside app/"));
+    }
+    if is_record(ws, path) {
+        return Err(ToolError::invalid("save_as must not be one of Craft Anything's own records; save it in a folder of the app such as Assets/"));
+    }
+    if path.is_dir() {
+        return Err(ToolError::invalid(format!("save_as names a folder; give a file path inside it ending in .{ext}")));
+    }
+    if !path.extension().is_some_and(|ending| ending.eq_ignore_ascii_case(ext)) {
         return Err(ToolError::invalid(format!("save_as must end in .{ext}")));
     }
-    let shown = path.strip_prefix(&app).unwrap_or(&path).display().to_string().replace('\\', "/");
-    Ok((path, shown))
+    for parent in path.ancestors().skip(1).take_while(|parent| inside(&app, parent)) {
+        match std::fs::metadata(parent) {
+            Ok(metadata) if !metadata.is_dir() => return Err(ToolError::invalid("A parent of save_as is a file, not a folder.")),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ToolError::io(parent.display(), error)),
+        }
+    }
+    Ok(())
+}
+
+fn is_record(ws: &Workspace, path: &Path) -> bool {
+    // Equal by lower- or upper-case mapping, so "Reference" and "attachmentſ" meet their records too.
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase() || a.to_uppercase() == b.to_uppercase();
+    let named = |root: &Path, p: &Path| {
+        p.strip_prefix(root).ok().and_then(|r| r.components().next()).is_some_and(|first| {
+            let first = first.as_os_str().to_string_lossy();
+            OWN_NAMES.iter().any(|n| same(n, &first))
+        })
+    };
+    // Asset writes also reserve checks/ in an in-place project: it holds verification evidence.
+    ws.is_own_record(path) || named(&ws.root, path) || matches!((real_path(&ws.root), real_path(path)), (Some(root), Some(p)) if named(&root, &p))
 }
 
 /// Go ahead if this stays within the budget, else ask the person (unless they said "always").
@@ -197,6 +249,9 @@ fn within_budget(ctx: &mut Ctx<'_>, inbox: &Inbox, ws: &mut Workspace, cost: f64
 
 /// Save a generated file and list it with its cost.
 fn keep(ws: &Workspace, path: &Path, rel: &str, kind: &str, made_from: &str, g: &Generated) -> Result<(), ToolError> {
+    // Generation can take minutes: validate again before writing, not only before paying.
+    let extension = path.extension().and_then(|ext| ext.to_str()).ok_or_else(|| ToolError::invalid("The generated asset has no file extension."))?;
+    validate_asset_path(ws, path, extension)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ToolError::io(parent.display(), e))?;
     }
@@ -282,6 +337,16 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         picture_maker = Some((image_model, picture_provider, picture_key));
     }
     let source = if from_prompt { None } else { Some(image_source(&j.ws, image)?) };
+    let picture_place = if from_prompt {
+        let picture_path = path.with_extension("png");
+        validate_asset_path(&j.ws, &picture_path, "png")?;
+        let picture_relative = picture_path.strip_prefix(j.ws.app_dir()).map_err(|_| ToolError::internal("the picture is outside app/"))?.display().to_string();
+        #[cfg(windows)]
+        let picture_relative = picture_relative.replace('\\', "/");
+        Some((picture_path, picture_relative))
+    } else {
+        None
+    };
     within_budget(ctx, &j.inbox, &mut j.ws, estimate)?;
     let mut cost = 0.0;
     let mut picture = Value::Null;
@@ -296,7 +361,7 @@ fn assets_model_generate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
                 "{prompt}. One whole object, centred and fully in view, on a plain light-grey background, soft even lighting, three-quarter view, no text."
             );
             let g = picture_provider.generate(&picture_key, &AssetRequest::Image { model: image_model, prompt: &described, shape: Shape::Square })?;
-            let (pic_path, pic_rel) = save_path(&j.ws, &format!("{}.png", rel.trim_end_matches(".glb").trim_end_matches(".GLB")), "png")?;
+            let (pic_path, pic_rel) = picture_place.ok_or_else(|| ToolError::internal("no place was chosen for the picture"))?;
             keep(&j.ws, &pic_path, &pic_rel, "image", prompt, &g)?;
             cost += g.cost_usd;
             picture = Value::String(pic_rel);
@@ -317,7 +382,7 @@ fn image_source(ws: &Workspace, image: &str) -> Result<String, ToolError> {
         return Ok(image.to_string());
     }
     let path = resolve(&ws.root, image)
-        .filter(|p| inside(&ws.root, p))
+        .filter(|p| inside(&ws.root, p) && really_inside(&ws.root, p))
         .ok_or_else(|| ToolError::invalid("image must be a web address or a picture inside the project"))?;
     let media = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("png") => "image/png",
@@ -335,6 +400,169 @@ fn image_source(ws: &Workspace, image: &str) -> Result<String, ToolError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_saving_uses_the_resolved_destination_not_the_display_hint() {
+        let (_dir, w) = ws();
+        std::fs::create_dir_all(w.app_dir().join("app")).unwrap();
+        let parent = w.app_dir().join("logo.png");
+        let nested = w.app_dir().join("app/logo.png");
+        std::fs::write(&parent, b"parent image").unwrap();
+        std::fs::write(&nested, b"nested image").unwrap();
+        let (path, relative) = save_path(&w, "Assets/../app/logo.png", "png").unwrap();
+        assert_eq!(path, nested);
+        let generated = Generated { url: "https://stand-in/image.png".into(), bytes: b"new nested image".to_vec(), cost_usd: 0.1 };
+        keep(&w, &path, &relative, "image", "test", &generated).unwrap();
+        assert_eq!(std::fs::read(nested).unwrap(), b"new nested image");
+        assert_eq!(std::fs::read(parent).unwrap(), b"parent image");
+    }
+
+    #[test]
+    fn review_a_file_as_output_parent_is_rejected_before_provider_billing() {
+        let (_dir, w) = ws();
+        std::fs::create_dir_all(w.app_dir()).unwrap();
+        std::fs::write(w.app_dir().join("Assets"), b"an app file").unwrap();
+        let stand_in = std::sync::Arc::new(StandIn::default());
+        let mut providers = AssetProviders::built_in();
+        providers.register(stand_in.clone());
+        let mut session = crate::testing::session();
+        session.settings.assets.image_model = Some("flux-schnell".into());
+        let engine = crate::Engine::new(session);
+        {
+            let mut session = engine.session();
+            session.ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+            session.ext.insert(std::sync::Arc::new(AssetKeys([("fal".into(), "k-1".into())].into())));
+            session.ext.insert(std::sync::Arc::new(providers));
+        }
+        assert!(
+            engine.call("assets_image_generate", json!({"prompt":"a sky","save_as":"Assets/icon.png"}), crate::CallOptions::new(crate::Caller::Mcp)).is_err()
+        );
+        assert!(stand_in.0.lock().unwrap().is_empty(), "a provider was called despite an impossible parent folder");
+        assert_eq!(std::fs::read(w.app_dir().join("Assets")).unwrap(), b"an app file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_unix_backslashes_remain_part_of_the_resolved_file_name() {
+        let (_dir, w) = ws();
+        std::fs::create_dir_all(w.app_dir().join("Assets")).unwrap();
+        let parent = w.app_dir().join("Assets/logo.png");
+        std::fs::write(&parent, b"unchanged").unwrap();
+        let (path, relative) = save_path(&w, r"Assets\logo.png", "png").unwrap();
+        assert_eq!(relative, r"Assets\logo.png");
+        let generated = Generated { url: "https://stand-in/image.png".into(), bytes: b"literal name".to_vec(), cost_usd: 0.1 };
+        keep(&w, &path, &relative, "image", "test", &generated).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"literal name");
+        assert_eq!(std::fs::read(parent).unwrap(), b"unchanged");
+    }
+
+    #[cfg(any(windows, unix))]
+    fn directory_link(source: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(source, link).unwrap();
+        #[cfg(windows)]
+        {
+            let out = craft_anything_platform::Process::new("cmd.exe")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(link)
+                .arg(source)
+                .timeout(Duration::from_secs(10))
+                .run()
+                .unwrap();
+            assert!(out.success, "{out:?}");
+        }
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn boundary_linked_apps_outputs_and_image_sources_are_refused() {
+        let (_dir, w) = ws();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("source.png"), b"outside").unwrap();
+        directory_link(outside.path(), &w.app_dir());
+        assert!(save_path(&w, "x.png", "png").is_err());
+        assert!(image_source(&w, "app/source.png").is_err());
+        #[cfg(unix)]
+        std::fs::remove_file(w.app_dir()).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(w.app_dir()).unwrap();
+        std::fs::create_dir(w.app_dir()).unwrap();
+        directory_link(outside.path(), &w.app_dir().join("out"));
+        assert!(save_path(&w, "out/x.png", "png").is_err());
+        assert!(image_source(&w, "app/out/source.png").is_err());
+        assert!(!outside.path().join("x.png").exists());
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn boundary_an_output_link_changed_during_generation_is_rechecked() {
+        let (_dir, w) = ws();
+        std::fs::create_dir_all(w.app_dir().join("Assets")).unwrap();
+        let (path, relative) = save_path(&w, "Assets/x.png", "png").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::rename(w.app_dir().join("Assets"), w.app_dir().join("earlier-assets")).unwrap();
+        directory_link(outside.path(), &w.app_dir().join("Assets"));
+        let generated = Generated { url: "https://stand-in/picture.png".into(), bytes: b"image".to_vec(), cost_usd: 0.1 };
+        assert!(keep(&w, &path, &relative, "image", "test", &generated).is_err(), "the output escaped after preflight");
+        assert!(!outside.path().join("x.png").exists());
+        assert!(w.assets().is_empty());
+    }
+
+    #[test]
+    fn boundary_invalid_intermediate_picture_paths_never_call_a_provider() {
+        let (_dir, w) = ws();
+        std::fs::create_dir_all(w.app_dir().join("Assets/crate.png")).unwrap();
+        let stand_in = std::sync::Arc::new(StandIn::default());
+        let mut providers = AssetProviders::built_in();
+        providers.register(stand_in.clone());
+        let mut session = crate::testing::session();
+        session.settings.assets.image_model = Some("flux-schnell".into());
+        let engine = crate::Engine::new(session);
+        {
+            let mut session = engine.session();
+            session.ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+            session.ext.insert(std::sync::Arc::new(AssetKeys([("fal".into(), "k-1".into())].into())));
+            session.ext.insert(std::sync::Arc::new(providers));
+        }
+        assert!(
+            engine
+                .call("assets_model_generate", json!({"prompt":"a crate","save_as":"Assets/crate.glb"}), crate::CallOptions::new(crate::Caller::Mcp))
+                .is_err()
+        );
+        assert!(stand_in.0.lock().unwrap().is_empty(), "a provider was called before validating the picture destination");
+        assert!(w.assets().is_empty());
+    }
+
+    #[test]
+    fn asset_outputs_refuse_aliases_folders_and_native_planning_records() {
+        let (_dir, ws) = ws();
+        for path in ["Assets./x.png", "Assets /x.png", "x.png:hidden.png", "REFERE~1/x.png"] {
+            assert!(save_path(&ws, path, "png").is_err(), "{path}");
+        }
+        std::fs::create_dir_all(ws.app_dir().join("Assets/folder.png")).unwrap();
+        assert!(save_path(&ws, "Assets/folder.png", "png").is_err());
+        assert!(save_path(&ws, "Assets/new/v1.2/sky~a.png", "png").is_ok());
+        assert!(save_path(&ws, "checks/own/icon.png", "png").is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "<p>Hi</p>").unwrap();
+        let in_place = Workspace::create_at(dir.path(), "Site", "x", TargetRef::None, Some(crate::workspace::ExistingFiles::Edit)).unwrap();
+        let state = in_place.investigation_dir().join("extensions/planning/state.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"kept planning state").unwrap();
+        for path in [
+            "Reference/x.png",
+            "attachmentſ/x.png",
+            "investigation.cany/extensions/planning/state.json",
+            "INVESTIGATION.CANY/extensions/planning/plan.png",
+            "inbox/x.png",
+            "checks/round-1/screenshot.png",
+        ] {
+            let ext = if path.ends_with(".json") { "json" } else { "png" };
+            assert!(save_path(&in_place, path, ext).is_err(), "{path}");
+        }
+        assert_eq!(std::fs::read(state).unwrap(), b"kept planning state");
+        assert!(save_path(&in_place, "images/new.png", "png").is_ok());
+    }
+
     use super::*;
     use crate::inbox::{Answer, InboxDir};
     use crate::workspace::TargetRef;
@@ -398,6 +626,33 @@ mod tests {
             self.0.lock().unwrap().push(endpoint);
             Ok(Generated { url: "https://stand-in/picture.png".into(), bytes, cost_usd: req.listed_cost() })
         }
+    }
+
+    #[test]
+    fn review_nested_model_picture_uses_the_same_resolved_folder() {
+        let (_d, w) = ws();
+        let stand_in = std::sync::Arc::new(StandIn::default());
+        let mut providers = AssetProviders::built_in();
+        providers.register(stand_in.clone());
+        let mut session = crate::testing::session();
+        session.settings.assets.image_model = Some("flux-schnell".into());
+        let e = crate::Engine::new(session);
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        e.session().ext.insert(std::sync::Arc::new(AssetKeys([("fal".to_string(), "k-1".to_string())].into())));
+        e.session().ext.insert(std::sync::Arc::new(providers));
+        let out = e
+            .call("assets_model_generate", json!({"prompt": "a crate", "save_as": "Assets/../app/crate.Glb"}), crate::CallOptions::new(crate::Caller::Mcp))
+            .unwrap();
+        let ToolOutput::Value(v) = out else { panic!("{out:?}") };
+        assert_eq!(v["saved"], "app/crate.Glb");
+        assert_eq!(v["picture"], "app/crate.png");
+        assert_eq!(*stand_in.0.lock().unwrap(), vec!["fal-ai/flux/schnell".to_string(), "tripo3d/p1/image-to-3d".to_string()], "the configured picture model");
+        assert_eq!(std::fs::read(w.app_dir().join("app/crate.Glb")).unwrap(), b"glb");
+        assert_eq!(std::fs::read(w.app_dir().join("app/crate.png")).unwrap(), b"png");
+        assert!(!w.app_dir().join("crate.Glb.png").exists());
+        let spent = w.assets_spent();
+        assert!((spent - (0.50 + 0.003 * 1.048576)).abs() < 1e-9, "{spent}");
+        assert_eq!(w.assets().len(), 2);
     }
 
     #[test]

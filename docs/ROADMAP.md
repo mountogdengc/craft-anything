@@ -730,9 +730,10 @@ complete while required checks or planned work remain unresolved.
 - [x] Backport the first reviewed upstream batch: responsive large-project histories and
       serialized, fail-closed project saves, preserving the planning extension.
       — claimed: Codex, branch bugfix/r5.8-responsive-safe-saves-20261211
-- [ ] Backport reviewed upstream agent permission, Clean room inheritance and asset-path guards,
+- [x] Backport reviewed upstream agent permission, Clean room inheritance and asset-path guards,
       preserving the native planning extension and locked saves (#2773, #2830, #2866).
       — claimed: Codex, branch bugfix/r5.8-agent-boundaries-20261211
+- [ ] Account for provider charges when generation succeeds but a subsequent asset save fails.
 - [ ] Deliver saved approval-save failure notices directly to a live conversation; this batch
       preserves the notice on disk and shows it after a feed reload.
 - [ ] Capture authenticated workflows and nested route/section states, and report redirected or

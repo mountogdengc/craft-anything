@@ -17,7 +17,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "rebuild_start",
             title: "Start a rebuild",
-            summary: "Start building: a new project from a request and a target (a web address, an absolute path, or - for none), or a follow-up on an existing project. A coding agent studies, builds, checks and refines in the background; follow it with rebuild_status and project_show, answer its questions with project_inbox_answer. Up to `build.parallel` projects build at once (2 by default); more are queued and start on their own as others finish. It runs a coding agent that writes and builds code, so it needs consent.",
+            summary: "Start building: a new project from a request and a target (a web address, an absolute path, or - for none), or a follow-up on an existing project. A coding agent studies, builds, checks and refines in the background; follow it with rebuild_status and project_show, answer its questions with project_inbox_answer. Up to `build.parallel` projects build at once (2 by default); more are queued and start on their own as others finish. It runs a coding agent that writes and builds code, so it needs consent. Only the person enables generated assets: for an agent or MCP caller, a new project starts with them off and reports when generate_assets was ignored.",
             beginner: "Starts making something.",
             toolset: Toolset::Projects,
             effects: Effects::LAUNCHES_PROCESS.union(Effects::EXECUTES_FOREIGN_CODE).union(Effects::WRITES_FILESYSTEM).union(Effects::ACCESSES_NETWORK),
@@ -147,7 +147,8 @@ pub struct StartParams {
     pub build_with: Option<String>,
     /// For a new game: the builder may generate pictures and 3D models (paid from the person's
     /// asset provider key, within the project's budget). Default false; change it later with
-    /// project_assets_allow.
+    /// project_assets_allow. Only the person turns this on: agent and MCP calls ignore true
+    /// for a new project and report that assets remain off.
     #[serde(default)]
     pub generate_assets: bool,
     /// The coding agent to use (an enabled backend name), kept with a new project for its later
@@ -323,6 +324,7 @@ fn rebuild_start(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     if let Some(name) = p.backend.as_deref() {
         builder_backend(&cfg, Some(name))?;
     }
+    let mut assets_ignored = false;
     let (ws, message) = match &p.project {
         Some(dir) => {
             if p.build_with.is_some() {
@@ -344,7 +346,9 @@ fn rebuild_start(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
                 (None, Some(d)) => project::Place::In(d),
                 (None, None) => project::Place::Projects,
             };
-            let ws = project::new_project(&ctx.session.settings, target, &p.request, place, p.build_with.as_deref(), p.generate_assets, p.backend.as_deref())?;
+            let generate_assets = p.generate_assets && !matches!(ctx.caller, craft_anything_engine::Caller::Mcp | craft_anything_engine::Caller::Agent);
+            assets_ignored = p.generate_assets && !generate_assets;
+            let ws = project::new_project(&ctx.session.settings, target, &p.request, place, p.build_with.as_deref(), generate_assets, p.backend.as_deref())?;
             if p.project_folder.is_some() || matches!(place, project::Place::At(..)) {
                 ctx.session.remember_project(&ws.root)?;
             }
@@ -386,6 +390,11 @@ fn rebuild_start(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
             json!({"project": root.display().to_string(), "started": false, "queued": position})
         }
     };
+    if assets_ignored {
+        out["generate_assets"] = json!(false);
+        out["generate_assets_note"] =
+            json!("generate_assets was ignored: only the person can turn on generated assets. Ask them to use the app or project_assets_allow.");
+    }
     if let Some(notice) = builder_notice {
         out["builder_notice"] = json!(notice);
     }
@@ -514,6 +523,36 @@ fn unanswered(taken: bool, minutes: u64) -> ToolError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boundary_new_projects_never_enable_assets_for_agents() {
+        let fake = super::super::StandIns::new();
+        let mut session = craft_anything_engine::testing::session();
+        session.settings.ai =
+            toml::from_str("[[backends]]\nname=\"Local\"\nkind=\"openai_compatible\"\nmodel=\"stand-in\"\nbase_url=\"http://127.0.0.1:0/v1\"\nenabled=true\n")
+                .unwrap();
+        session.settings.save_to(&session.config_dir().join("config.toml")).unwrap();
+        let run_set = RunSet::new(2).with_starter(fake.starter());
+        session.ext.insert(Arc::new(Runs(Arc::new(Mutex::new(run_set)))));
+        let engine = Engine::shared(session, specs());
+        for caller in [Caller::Agent, Caller::Mcp, Caller::Cli, Caller::Ui] {
+            let dir = tempfile::tempdir().unwrap();
+            let call = |id, params| engine.call(id, params, CallOptions::new(caller).with_consent(Consent::Granted));
+            let result = call(
+                "rebuild_start",
+                json!({"request":"A snake game","target":"-","projects_dir":dir.path(),"generate_assets":true,"backend":"Local","rounds":0}),
+            )
+            .unwrap()
+            .to_json();
+            let root = PathBuf::from(result["result"]["project"].as_str().unwrap());
+            let agent = matches!(caller, Caller::Agent | Caller::Mcp);
+            assert_eq!(Workspace::open(&root).unwrap().manifest.generate_assets, !agent, "{caller:?}");
+            assert_eq!(result["result"]["generate_assets_note"].is_string(), agent, "{result}");
+            assert!(call("rebuild_start", json!({"project":root,"request":"change it","generate_assets":true})).is_err());
+            assert_eq!(Workspace::open(&root).unwrap().manifest.generate_assets, !agent);
+            fake.finish(&root);
+        }
+    }
+
     use super::*;
     use craft_anything_engine::{CallOptions, Caller, Consent, Engine};
 
