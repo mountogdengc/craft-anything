@@ -234,11 +234,7 @@ impl CraftApp {
     /// Submit the matching picker's selection for background validation and persistence against its captured context.
     pub fn set_agent_model(&mut self, name: &str, model: Option<String>, thinking: Option<craft_anything_ai::Effort>) {
         let Some(picker) = self.agent_model_picker.take().filter(|p| p.context.backend.config.name == name) else { return };
-        let hub = self.hub.clone();
-        self.jobs.spawn(tr("Change an AI's model"), false, move |_| {
-            hub.set_agent_selection(&picker.context, model.as_deref(), thinking).map_err(|e| e.for_people())?;
-            Ok(crate::backends(&hub))
-        });
+        self.queue_model_save(name, crate::ModelSave::Agent { context: Box::new(picker.context), model, thinking });
     }
 
     /// Use `model` for an AI from now on.
@@ -299,6 +295,12 @@ impl CraftApp {
         let job = match request {
             crate::ModelSave::Model(model) => self.jobs.spawn(tr("Change an AI's model"), false, move |_| {
                 let result = hub.set_model(&name, &model).and_then(|saved| {
+                    if saved { Ok(crate::read_backends(&hub)) } else { Err(craft_anything_engine::evidence::ToolError::invalid("The AI backend was removed.")) }
+                });
+                Ok(crate::Done::ModelChanged { name, result })
+            }),
+            crate::ModelSave::Agent { context, model, thinking } => self.jobs.spawn(tr("Change an AI's model"), false, move |_| {
+                let result = hub.set_agent_selection(&context, model.as_deref(), thinking).and_then(|saved| {
                     if saved { Ok(crate::read_backends(&hub)) } else { Err(craft_anything_engine::evidence::ToolError::invalid("The AI backend was removed.")) }
                 });
                 Ok(crate::Done::ModelChanged { name, result })

@@ -80,3 +80,12 @@ The parity inventory excludes immutable queries and crate-visible helpers consis
 its existing scanner; its two new scanned private helpers have plumbing rows. No re-review
 or full workspace/live/native Unix/manual desktop acceptance was run. Documentation and the
 review fix commit are delivered on the named branch in a draft PR, left unmerged.
+
+2026-12-12 premerge review: one important catalog/context overlap finding. Both catalog
+selection and context writes now share the same backend queue, retaining captured-context
+validation. Three regressions failed before the fix and passed afterward: both overlap
+directions and removed catalog backend. Agent default selection avoids live catalog I/O.
+Fresh final validation: 122 scoped tests, zero ignored; desktop, strict UI Clippy, fmt,
+layers, locks and source secrets pass. No new dependencies, writers, planning or formats.
+The user authorized review and merge of PR #11; this finding is fixed in that PR before
+squash merge. Agent rediscovery remains discussion only and unclaimed.

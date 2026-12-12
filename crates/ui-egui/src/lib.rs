@@ -147,6 +147,7 @@ pub enum Route {
 /// A queued model or context change, serialized with other writes to that backend.
 enum ModelSave {
     Model(String),
+    Agent { context: Box<craft_anything_ai::ModelContext>, model: Option<String>, thinking: Option<craft_anything_ai::Effort> },
     Options(craft_anything_ai::model_options::SetModelOptions),
 }
 
@@ -2435,6 +2436,61 @@ mod backend_stability_tests {
             assert!(started.elapsed() < Duration::from_secs(20), "settings jobs did not settle");
             std::thread::park_timeout(Duration::from_millis(1));
         }
+    }
+
+    fn catalog_app() -> CraftApp {
+        let mut app = configured_app();
+        let mut config = app.hub.config();
+        config.backends.iter_mut().find(|entry| entry.config.name == "Copilot").unwrap().options.cli_model = Some("old-model".into());
+        app.hub.save_config(&config).unwrap();
+        let context = app.hub.model_context("Copilot").unwrap();
+        app.agent_model_picker = Some(builders::AgentModelPicker { request: 1, context, model: None, thinking: None, result: Some(Ok(Vec::new())) });
+        app.handle_done(jobs::Finished { job: 0, result: Ok(backends(&app.hub)) });
+        app
+    }
+
+    fn old_model_options() -> craft_anything_ai::model_options::SetModelOptions {
+        let mut params = options(craft_anything_ai::config::CliContext::Long);
+        params.expected_cli_model = Some("old-model".into());
+        params
+    }
+
+    /// Choosing the agent default validates without querying or launching an agent.
+    #[test]
+    fn premerge_catalog_selection_and_context_writes_share_one_worker() {
+        let mut app = catalog_app();
+        let before = app.jobs.list.len();
+        app.set_agent_model("Copilot", None, None);
+        app.set_model_options(old_model_options());
+        assert_eq!(app.jobs.list.len() - before, 1, "context must wait for the catalog selection worker");
+        drain_jobs(&mut app);
+        let options = app.hub.options();
+        assert_eq!(options["Copilot"].cli_model, None, "stale context cannot restore the old catalog model");
+        assert_eq!(options["Copilot"].cli_context, None);
+        assert!(app.state.toasts.iter().any(|(_, error)| *error), "the stale context choice must explain its rejection");
+    }
+
+    #[test]
+    fn premerge_a_queued_catalog_selection_keeps_its_captured_context_guard() {
+        let mut app = catalog_app();
+        let before = app.jobs.list.len();
+        app.set_model_options(old_model_options());
+        app.set_agent_model("Copilot", None, None);
+        assert_eq!(app.jobs.list.len() - before, 1, "catalog selection must wait for the context worker");
+        drain_jobs(&mut app);
+        let options = app.hub.options();
+        assert_eq!(options["Copilot"].cli_model.as_deref(), Some("old-model"));
+        assert_eq!(options["Copilot"].cli_context, Some(craft_anything_ai::config::CliContext::Long));
+        assert!(app.state.toasts.iter().any(|(_, error)| *error), "queueing must not remove the picker's stale-context protection");
+    }
+
+    #[test]
+    fn premerge_a_removed_catalog_backend_reports_failure() {
+        let mut app = catalog_app();
+        app.hub.remove_backend("Copilot").unwrap();
+        app.set_agent_model("Copilot", None, None);
+        drain_jobs(&mut app);
+        assert!(app.state.toasts.iter().any(|(text, error)| *error && text.contains("removed")), "a removed catalog backend was not saved");
     }
 
     #[test]

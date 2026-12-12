@@ -35,3 +35,8 @@ another. Keep pending role indicators separate from confirmed builder/extractor 
 a role-save result is older than the latest snapshot, wait for a tracked authoritative read
 before resuming Start. A role failure cancels every pending Start handoff. Preserve existing
 cross-client hub semantics; broader configuration concurrency is outside this UI batch.
+
+Premerge adaptation: catalog-backed agent selections share the per-backend model/context
+queue. Preserve the original captured ModelContext for validation at execution time; a
+stale queued picker fails rather than rebasing its selection silently. Removed catalog
+backends report failure. No change to agent discovery or the underlying hub APIs.

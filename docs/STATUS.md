@@ -20,14 +20,17 @@ resume. A failed role save cancels deferred Starts while other valid queued choi
 save. Editing the Make draft or refusing its pictures cancels the waiting Start; accepted
 pictures update it. Normal Start continues through required native planning preparation.
 
-Windows validation passed 224 distinct scoped tests, with one existing live-clipboard test
-ignored because it replaces the system clipboard. Coverage includes all UI unit tests,
-affected settings/Start smoke checks, UI planning/parity, planned rebuild/readiness/no-write
-regressions, locked workspace/feed saves and planning storage/session integrations. The UI
-unit group is broader than one settings test because the shared result controller also
-handles project creation and picture checks. Six important independent-review findings
-were reproduced and fixed with regressions. Desktop debug build, strict UI all-target
-Clippy, formatting, layers, locks and source secrets passed.
+Windows premerge validation passed 122 distinct scoped tests with none ignored: 23 backend
+ordering/queue regressions, 2 picture handoffs, 9 affected settings/catalog/Start smoke tests,
+7 UI planning/parity tests, 21 planned rebuild/readiness/no-write tests, and 60 locked
+workspace/feed and planning storage/session tests. Desktop debug build, strict UI all-target
+Clippy, formatting, layers, locks and source secrets passed. Initial broader UI validation
+had one existing live-clipboard test ignored because it replaces the system clipboard.
+
+The initial independent review's six important issues were reproduced and fixed. Premerge
+review found the catalog-backed agent picker bypassed the queue: it now serializes with
+context writes, retains captured-context validation and rejects a removed backend. Three
+new regressions failed before that fix and pass afterward, without launching any agent.
 
 Native planning, environment-key handling, approval/run-mode guards, live-answer updates
 and locked writer implementations are unchanged. Manifest 6, feed 5 and planning 1 remain;
