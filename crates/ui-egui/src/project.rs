@@ -63,6 +63,14 @@ impl CraftApp {
         if request.is_empty() {
             return;
         }
+        // A Start uses only confirmed role choices, then follows the existing planning path.
+        if self.roles_saving() {
+            self.start_after_pictures = None;
+            self.ghidra.start_after = None;
+            self.engine_flow.start_after = false;
+            self.start_after_roles = Some(draft);
+            return;
+        }
         let Some(backend) = self.builder_backend(draft.ai.as_deref()) else { return self.need_builder(true) };
         // Make's pictures are still being checked: start once they are in.
         if self.pending_make_checks > 0 {
@@ -455,7 +463,7 @@ impl CraftApp {
                 }
             }
             PictureTarget::Make => {
-                if let Some(draft) = self.start_after_pictures.as_mut() {
+                for draft in self.start_after_pictures.iter_mut().chain(self.start_after_roles.iter_mut()) {
                     for f in &files {
                         if craft_anything_engine::workspace::is_picture(f) && !draft.pictures.contains(f) {
                             draft.pictures.push(f.clone());
@@ -503,6 +511,7 @@ impl CraftApp {
         self.pending_make_checks = self.pending_make_checks.saturating_sub(1);
         if refused {
             self.start_after_pictures = None;
+            self.start_after_roles = None;
             return;
         }
         if self.pending_make_checks == 0
@@ -2927,5 +2936,38 @@ mod waiting_status_tests {
             *answer = Some("Blue".into());
         }
         assert_eq!(now_words(&app, &now), None);
+    }
+}
+
+#[cfg(test)]
+mod role_picture_tests {
+    use super::*;
+    fn waiting() -> CraftApp {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.roles_job = Some(90);
+        app.pending_make_checks = 1;
+        app.state.make.request = "A notes app".into();
+        app.start_make();
+        assert!(app.start_after_roles.is_some());
+        app
+    }
+    #[test]
+    fn accepted_make_pictures_follow_the_draft_waiting_for_role_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let picture = dir.path().join("reference.png");
+        std::fs::write(&picture, b"\x89PNG\r\n\x1a\n").unwrap();
+        let mut app = waiting();
+        app.pictures_checked(vec![picture.clone()], None, PictureTarget::Make);
+        assert!(app.state.make.pictures.contains(&picture));
+        assert!(app.start_after_roles.as_ref().unwrap().pictures.contains(&picture), "the retained Start must receive the checked picture too");
+        assert!(app.creating.is_none());
+    }
+    #[test]
+    fn a_refused_picture_cancels_the_start_waiting_for_role_saves() {
+        let mut app = waiting();
+        app.pictures_checked(Vec::new(), Some("oversized.png".into()), PictureTarget::Make);
+        assert!(app.start_after_roles.is_none(), "a refused reference must not become a build with no reference");
+        assert!(app.creating.is_none());
+        assert_eq!(app.state.make.request, "A notes app");
     }
 }

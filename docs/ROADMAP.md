@@ -736,6 +736,11 @@ complete while required checks or planned work remain unresolved.
 - [x] Backport approval waiting status and consistent CLI/ACP progress (#2849, #2901),
       preserving native planning, agent approval guards and locked saves.
       — claimed: Codex, branch bugfix/r5.8-run-status-20261211
+- [x] Backport backend settings stability: ordered snapshots/model-option results and queued
+      role saves that gate Start, preserving native planning and locked project saves.
+      — claimed: Codex, branch bugfix/r5.8-backend-settings-20261211
+- [ ] Rediscover coding agents after restart on the ordered-settings foundation (#2848);
+      preserve explicitly disabled agents.
 - [ ] Keep empty streamed text deltas from adding a blank CLI line before the next status.
 - [ ] Account for provider charges when generation succeeds but a subsequent asset save fails.
 - [ ] Deliver saved approval-save failure notices directly to a live conversation; this batch

@@ -346,6 +346,8 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     // The AI whose Remove was pressed once: asked again before its key is deleted.
     let confirm_id = egui::Id::new("remove-ai");
     let confirming: Option<String> = ui.data(|d| d.get_temp(confirm_id));
+    let role_builder = app.role_selection(craft_anything_ai::Role::Builder).map(str::to_string);
+    let role_extractor = app.role_selection(craft_anything_ai::Role::Extractor).map(str::to_string);
     for b in &app.backends {
         widgets::panel(&t).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -614,7 +616,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     pick = Some(b.name.clone());
                 }
                 // Who builds: the chosen one says so (click to go back to automatic).
-                if app.builder.as_ref() == Some(&b.name) {
+                if role_builder.as_deref() == Some(b.name.as_str()) {
                     if widgets::secondary(ui, Some("hammer"), "Builds").on_hover_text(tr("Builds use this one. Click to choose automatically again.")).clicked()
                     {
                         builds = Some(None);
@@ -624,7 +626,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                 }
                 // Who takes a game's files out in Deep mode (an API backend, e.g. Kimi K3).
                 if b.kind != BackendKind::AgentCli {
-                    if app.extractor.as_ref() == Some(&b.name) {
+                    if role_extractor.as_deref() == Some(b.name.as_str()) {
                         if widgets::secondary(ui, Some("package"), "Extracts")
                             .on_hover_text(tr("In Deep mode this one takes a game's own files out after the study. Click to stop."))
                             .clicked()
