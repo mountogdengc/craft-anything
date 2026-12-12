@@ -1318,14 +1318,24 @@ const NOW_LENGTH: usize = 90;
 
 /// "Now: Running cargo test (42s)", or what finished last between actions.
 fn now_words(app: &CraftApp, now: &ActivityNow) -> Option<String> {
+    let short = |w: String| match w.char_indices().nth(NOW_LENGTH) {
+        Some((end, _)) => format!("{}…", w.get(..end).unwrap_or_default()),
+        None => w,
+    };
     let words = |a: &Action| {
         let registry = app.engine.registry();
-        let w = a.words_with(|tool| registry.canonical(tool).and_then(|id| registry.get(id)).map(|s| s.title.to_string()));
-        match w.char_indices().nth(NOW_LENGTH) {
-            Some((end, _)) => format!("{}…", w.get(..end).unwrap_or_default()),
-            None => w,
-        }
+        short(a.words_with(|tool| registry.canonical(tool).and_then(|id| registry.get(id)).map(|s| s.title.to_string())))
     };
+    // A card waiting for the person holds the action back: it hasn't started. A request can
+    // come before its action is recorded; the card's own title says what it waits on then.
+    let open = app.state.feed.iter().find_map(|i| match i {
+        FeedItem::Ask { request, answer: None, .. } => Some(request),
+        _ => None,
+    });
+    if let Some(request) = open {
+        let what = now.current.as_ref().map_or_else(|| short(request.title.clone()), |(a, _)| words(a));
+        return Some(trf("Waiting for your answer: {what}", &[("what", &what)]));
+    }
     match (&now.current, &now.last) {
         (Some((a, took)), _) => {
             let line = trf("Now: {what} ({time})", &[("what", &words(a)), ("time", &crate::usage::duration_words(*took))]);
@@ -2779,5 +2789,34 @@ mod one_line_tests {
         assert!(cut.ends_with('…'));
         let spaced = format!("{} tail", "a".repeat(89));
         assert_eq!(one_line(&spaced), format!("{}…", "a".repeat(89)), "a cut never leaves a space before the ellipsis");
+    }
+}
+
+#[cfg(test)]
+mod waiting_status_tests {
+    use super::*;
+
+    #[test]
+    fn waiting_card_titles_are_bounded_unicode_and_answered_cards_restore_activity() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let request = craft_anything_engine::inbox::Request {
+            id: "waiting-2".into(),
+            kind: craft_anything_engine::inbox::RequestKind::Question,
+            title: "界".repeat(110),
+            detail: String::new(),
+            choices: Vec::new(),
+            allow_text: true,
+            action: None,
+            created_ms: 0,
+        };
+        app.state.feed.push(FeedItem::Ask { request, answer: None });
+        let now = ActivityNow { current: None, last: None, others: 0 };
+        let text = now_words(&app, &now).expect("waiting status before any action");
+        assert!(text.starts_with("Waiting for your answer: "));
+        assert!(text.ends_with(&format!("{}…", "界".repeat(90))));
+        if let Some(FeedItem::Ask { answer, .. }) = app.state.feed.last_mut() {
+            *answer = Some("Blue".into());
+        }
+        assert_eq!(now_words(&app, &now), None);
     }
 }
