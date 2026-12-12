@@ -697,6 +697,7 @@ pub struct AcpConversation {
     /// The backend's stored key and its `authMethods` id, for an agent that asks the host to
     /// `authenticate` (`ACP_KEY_AGENTS`: Devin).
     auth: Option<(String, String)>,
+    deep: bool,
 }
 
 impl AcpConversation {
@@ -838,7 +839,14 @@ impl AcpConversation {
             access_error: None,
             session_config: Vec::new(),
             auth: None,
+            deep: false,
         }
+    }
+
+    /// Mode inherited by our CLI launched by this agent.
+    pub fn with_deep(mut self, deep: bool) -> Self {
+        self.deep = deep;
+        self
     }
 
     fn lock(&self) -> craft_anything_platform::sync::MutexGuard<'_, Option<Shared>> {
@@ -870,7 +878,7 @@ impl AcpConversation {
             .args(&self.args)
             .cwd(&self.cwd)
             // Our own CLI, started from inside the agent, calls tools as an agent (not the person).
-            .env(craft_anything_engine::AGENT_ENV, "1")
+            .env(craft_anything_engine::AGENT_ENV, craft_anything_engine::agent_env_value(self.deep))
             .stdin(StdinMode::Piped)
             // One process serves the whole chat; a builder turn may take hours.
             .timeout(Duration::from_secs(24 * 3600))
@@ -1032,6 +1040,26 @@ impl Drop for AcpConversation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boundary_acp_inherits_the_run_mode_without_starting_a_process() {
+        for deep in [false, true] {
+            let config = crate::BackendConfig {
+                name: "Test".into(),
+                kind: crate::BackendKind::AgentCli,
+                model: "gemini-cli".into(),
+                base_url: None,
+                ssh_host: None,
+                enabled: true,
+            };
+            let options =
+                crate::BackendOptions { command: Some(std::env::current_exe().unwrap().display().to_string()), acp: Some(true), ..Default::default() };
+            let mut spec = super::super::CliSpec::new(config, options, false, None);
+            spec.deep = deep;
+            let conversation = super::super::acp_for(&spec).unwrap();
+            assert_eq!(conversation.deep, deep);
+        }
+    }
+
     use super::*;
 
     #[test]

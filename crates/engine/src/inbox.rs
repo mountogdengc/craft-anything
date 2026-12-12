@@ -123,6 +123,13 @@ impl Answer {
     }
 }
 
+impl Request {
+    /// Agent callers may answer ordinary questions; approvals belong to the person.
+    pub fn answerable_by(&self, caller: crate::Caller) -> bool {
+        self.kind != RequestKind::Approval || matches!(caller, crate::Caller::Ui | crate::Caller::Cli)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Inbox {
     dir: PathBuf,
@@ -180,15 +187,44 @@ impl Inbox {
         Ok(id)
     }
 
+    /// Read the addressed waiting request, binding its payload identity to its file name.
+    /// Malformed, linked, special or oversized records are refused without writing an answer.
+    pub fn request(&self, id: &str) -> Result<Option<Request>, ToolError> {
+        use std::io::Read as _;
+        let path = self.path(id, "request")?;
+        if self.path(id, "answer")?.exists() {
+            return Ok(None);
+        }
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(ToolError::io(path.display(), error)),
+        };
+        if !metadata.file_type().is_file() {
+            return Err(ToolError::invalid("This inbox request is not a regular file."));
+        }
+        const MAX_REQUEST_BYTES: u64 = 1 << 20;
+        let file = std::fs::File::open(&path).map_err(|error| ToolError::io(path.display(), error))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut bytes).map_err(|error| ToolError::io(path.display(), error))?;
+        if bytes.len() as u64 > MAX_REQUEST_BYTES {
+            return Err(ToolError::invalid("This inbox request is larger than 1 MB."));
+        }
+        let request: Request = serde_json::from_slice(&bytes).map_err(|_| ToolError::invalid("This inbox request could not be read."))?;
+        if request.id != id {
+            return Err(ToolError::invalid("This inbox request's ID does not match its file name."));
+        }
+        Ok(Some(request))
+    }
+
     /// Requests without an answer yet, oldest first. Unreadable files are skipped.
     pub fn pending(&self) -> Vec<Request> {
         let Ok(rd) = std::fs::read_dir(&self.dir) else { return Vec::new() };
         let mut out: Vec<Request> = rd
             .flatten()
             .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".request.json")).map(str::to_string))
-            .filter(|id| valid_id(id) && !self.dir.join(format!("{id}.answer.json")).exists())
-            .filter_map(|id| std::fs::read(self.dir.join(format!("{id}.request.json"))).ok())
-            .filter_map(|b| serde_json::from_slice::<Request>(&b).ok())
+            .filter(|id| valid_id(id))
+            .filter_map(|id| self.request(&id).ok().flatten())
             .collect();
         out.sort_by_key(|r| r.created_ms);
         out
@@ -224,6 +260,21 @@ impl Inbox {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_pending_rejects_mismatched_and_oversized_request_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::new(dir.path());
+        let id = inbox.post(RequestKind::Question, "Color?", "", vec![], true, None).unwrap();
+        let mut request = inbox.pending().pop().unwrap();
+        request.id = "different".into();
+        std::fs::write(inbox.path(&id, "request").unwrap(), serde_json::to_vec(&request).unwrap()).unwrap();
+        assert!(inbox.pending().is_empty(), "a payload ID is not the record's identity");
+        request.id = id.clone();
+        request.detail = "x".repeat(1 << 20);
+        std::fs::write(inbox.path(&id, "request").unwrap(), serde_json::to_vec(&request).unwrap()).unwrap();
+        assert!(inbox.pending().is_empty(), "oversized records are not loaded into the inbox");
+    }
+
     use super::*;
 
     #[test]

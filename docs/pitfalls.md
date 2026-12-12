@@ -4,6 +4,18 @@ Mistakes made while building this project, what they cost, and the rule that pre
 Read this before your first change; add to it when you make a new mistake worth not repeating.
 Keep entries short: what happened, then the rule.
 
+## Permission and asset regression fixtures
+
+**A request payload ID and a displayed asset path were treated as identities.** A malformed
+inbox file could impersonate another request, and reparsing a relative display path could
+drop a legitimate nested app/ folder. Read the addressed bounded request and validate its ID;
+revalidate the original resolved Path after generation and derive intermediate images from it.
+Check existing parent directories before calling a paid provider.
+
+**An unreachable provider fixture retried instead of finishing promptly.** For CLI flag and
+project-creation tests, stop at missing credentials before worker startup. Use injected
+providers for generation behavior rather than depending on retry timing.
+
 ## Git and pull requests
 
 **A copied capture lost its mode when the new manifest field was added.** The images and study

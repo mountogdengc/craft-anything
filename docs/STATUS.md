@@ -6,6 +6,40 @@ workspace clippy, layers, fmt and the secret scan of all history were clean. Chi
 
 ## What works, and how it was checked
 
+### Agent permissions and asset destinations (R5.8)
+
+Agent/MCP callers may answer questions and tighten choices, but cannot answer approval cards,
+raise an asset budget or enable generated assets. Budget and approval changes compare the
+latest person-owned choices inside the existing manifest lock. Direct CLI rebuilds launched
+by agents likewise leave approval cards for the person, including in unattended mode. Inbox
+reads bind the payload ID to the addressed regular file and cap each record at 1 MB.
+
+Agent-launched CLI commands inherit the run's Clean room/Deep choice through local, SSH and
+ACP launches. Clean room, empty and legacy markers override saved Deep settings and ignore
+--deep. New projects started by agents keep paid assets off and explain ignored requests.
+The CLI on an SSH host must also contain this fix; an older remote CLI cannot enforce it.
+The marker carries application policy, not an operating-system security boundary.
+
+Generated asset destinations reject aliases, linked escapes, directories, non-directory
+parents and host-owned records, including native planning data and in-place check evidence.
+The intermediate image for a model is checked before paying. Saves recheck the resolved
+destination after generation without reparsing its display path, preserving nested folders.
+Local image inputs cannot follow links outside the project. Existing-link validation does
+not provide race-free filesystem isolation. Provider charges after a later save failure
+remain a recorded follow-up.
+
+Planning state 1, manifest 6 and feed 5 are unchanged, as are required planning readiness,
+strict Incomplete outcomes, the two-turn no-write limit, locked saves and answer-only updates.
+Windows validation passed 554 distinct scoped tests with none ignored: affected engine
+permissions/assets/inbox/workspace/feed and planning/migration integrations; planning storage;
+CLI units/integrations; AI agent/rebuild regressions; MCP; and UI planning/headless parity.
+Regression failures were observed before their fixes, including all independent-review findings.
+Windows junctions, fake asset providers and isolated CLI configurations supplied path and
+permission evidence. CLI/desktop builds, strict engine/AI/CLI Clippy, formatting, layers,
+locks, source secret scan and generated tool/schema checks passed. No live paid providers,
+live agent/SSH/ACP services, user projects, desktop acceptance, native Unix run, release build
+or full workspace suite was used. L0–L2 were unchanged, so WebAssembly was not rerun.
+
 ### Responsive large projects and safer saves (R5.8)
 
 Settled offscreen conversation rows reuse measured heights. Keyboard navigation, text selection

@@ -45,7 +45,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "project_inbox_answer",
             title: "Answer a project's question",
-            summary: "Answer a question or approval a project is waiting on (an id from project_show): a choice or text for questions, allow (and always) for approvals. The answer reaches a running build at once and is kept in the project's conversation.",
+            summary: "Answer a question or approval a project is waiting on (an id from project_show): a choice or text for questions, allow (and always) for approvals. The answer reaches a running build at once and is kept in the project's conversation. Only the person may answer an approval; agents may answer ordinary questions.",
             beginner: "Answers a question the builder asked you.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM.union(Effects::CHANGES_UI_STATE),
@@ -166,7 +166,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "project_assets_budget",
             title: "Set a project's asset budget",
-            summary: "Set what a project may spend on generated pictures and 3D models (US dollars), or read it with no amount. Shows what's been spent so far.",
+            summary: "Set what a project may spend on generated pictures and 3D models (US dollars), or read it with no amount. Shows what's been spent so far. Only the person raises the budget; an agent may read or lower it.",
             beginner: "Changes how much a project may spend on generated art.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM,
@@ -177,7 +177,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "project_assets_allow",
             title: "Let a project generate assets",
-            summary: "Turn on or off whether the builder may generate pictures and 3D models for a project (paid per asset from its asset budget, and only with an asset provider's key), or read it with no value. Off until the person turns it on.",
+            summary: "Turn on or off whether the builder may generate pictures and 3D models for a project (paid per asset from its asset budget, and only with an asset provider's key), or read it with no value. Off until the person turns it on; an agent may only read it or turn it off.",
             beginner: "Chooses whether your game may get generated pictures and 3D models.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM,
@@ -268,14 +268,26 @@ pub struct BudgetParams {
     pub budget_usd: Option<f64>,
 }
 
-fn project_assets_budget(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn agent(ctx: &Ctx<'_>) -> bool {
+    matches!(ctx.caller, crate::Caller::Mcp | crate::Caller::Agent)
+}
+
+fn project_assets_budget(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: BudgetParams = parse_params(params)?;
     let mut ws = open(&p.project)?;
     if let Some(b) = p.budget_usd {
         if !b.is_finite() || !(0.0..=10_000.0).contains(&b) {
             return Err(ToolError::invalid("budget_usd must be between 0 and 10000."));
         }
-        ws.set_person(|m| m.asset_budget_usd = b)?;
+        let agent = agent(ctx);
+        ws.try_set_person(|m| {
+            if agent && b > m.asset_budget_usd {
+                return Err(ToolError::new(ErrorCode::NoPermission, "An agent can't raise what this project may spend on generated assets.")
+                    .with_remediation("Ask the person to change it in the app (the project's asset budget) or with the CLI. An agent may lower it."));
+            }
+            m.asset_budget_usd = b;
+            Ok(())
+        })?;
     }
     Ok(ToolOutput::Value(json!({"budget_usd": ws.manifest.asset_budget_usd, "spent_usd": ws.assets_spent()})))
 }
@@ -290,11 +302,19 @@ pub struct AllowAssetsParams {
     pub allow: Option<bool>,
 }
 
-fn project_assets_allow(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn project_assets_allow(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: AllowAssetsParams = parse_params(params)?;
     let mut ws = open(&p.project)?;
     if let Some(allow) = p.allow {
-        ws.set_person(|m| m.generate_assets = allow)?;
+        let agent = agent(ctx);
+        ws.try_set_person(|m| {
+            if agent && allow && !m.generate_assets {
+                return Err(ToolError::new(ErrorCode::NoPermission, "An agent can't turn on generated assets for this project.")
+                    .with_remediation("Ask the person to turn it on in the app (the project's assets) or with the CLI. An agent may turn it off."));
+            }
+            m.generate_assets = allow;
+            Ok(())
+        })?;
     }
     Ok(ToolOutput::Value(json!({"generate_assets": ws.manifest.generate_assets})))
 }
@@ -437,21 +457,23 @@ fn project_approvals_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
             // to loosen, from the app or the CLI. Checked with Auto mode on and off, so switching it
             // later doesn't hand over what the agent changed (an unchosen kind set to its default
             // now, or a refusal given back to a default that asks).
-            let agent = matches!(ctx.caller, crate::Caller::Mcp | crate::Caller::Agent);
-            let looser = [true, false]
-                .into_iter()
-                .any(|auto| chosen.unwrap_or_else(|| kind.default_in(auto)).strictness() < ws.manifest.approval(kind, auto).strictness());
-            if agent && looser {
-                return Err(ToolError::new(ErrorCode::NoPermission, format!("An agent can't loosen what \"{}\" gets in this project.", kind.name()))
-                    .with_remediation("Ask the person to change it in the app (the project's approvals) or with the CLI."));
-            }
-            ws.set_person(|m| match chosen {
-                Some(a) => {
-                    m.approvals.insert(kind, a);
+            let agent = agent(ctx);
+            ws.try_set_person(|m| {
+                let looser =
+                    [true, false].into_iter().any(|auto| chosen.unwrap_or_else(|| kind.default_in(auto)).strictness() < m.approval(kind, auto).strictness());
+                if agent && looser {
+                    return Err(ToolError::new(ErrorCode::NoPermission, format!("An agent can't loosen what \"{}\" gets in this project.", kind.name()))
+                        .with_remediation("Ask the person to change it in the app (the project's approvals) or with the CLI."));
                 }
-                None => {
-                    m.approvals.remove(&kind);
+                match chosen {
+                    Some(a) => {
+                        m.approvals.insert(kind, a);
+                    }
+                    None => {
+                        m.approvals.remove(&kind);
+                    }
                 }
+                Ok(())
             })?;
         }
         (Some(_), None) => return Err(ToolError::invalid("mode is needed with kind: allow, ask, refuse or default")),
@@ -584,15 +606,19 @@ fn project_show(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     Ok(ToolOutput::Value(out))
 }
 
-fn project_inbox_answer(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn project_inbox_answer(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: AnswerParams = parse_params(params)?;
     let ws = open(&p.project)?;
     let inbox = Inbox::new(ws.inbox_dir());
     // Taken before it's answered: the session that asked may read and remove it right after.
-    let Some(question) = inbox.pending().into_iter().find(|r| r.id == p.id) else {
+    let Some(question) = inbox.request(&p.id)? else {
         return Err(ToolError::new(ErrorCode::NotFound, format!("No question {} is waiting in this project.", p.id))
             .with_remediation("Use project_show to see the questions still waiting."));
     };
+    if !question.answerable_by(ctx.caller) {
+        return Err(ToolError::new(ErrorCode::NoPermission, "Only the person may answer a project's approval.")
+            .with_remediation("Ask the person to answer the approval in the app or with the CLI. An agent may answer ordinary questions."));
+    }
     let answer = Answer { choice: p.choice, text: p.text, allow: p.allow, always: p.always };
     let shown = match answer.allow {
         Some(true) if answer.always => "Always allowed".to_string(),
@@ -677,6 +703,101 @@ fn folder_to_open(ws: &Workspace, app: bool, pin: Option<u32>) -> Result<PathBuf
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_an_inbox_payload_cannot_authorize_a_different_file_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "x", "x", TargetRef::None).unwrap();
+        let inbox = Inbox::new(ws.inbox_dir());
+        let id = inbox.post(RequestKind::Approval, "Spend?", "", vec![], false, None).unwrap();
+        let mut shadow = inbox.pending().into_iter().find(|r| r.id == id).unwrap();
+        shadow.kind = RequestKind::Question;
+        shadow.created_ms = 0;
+        std::fs::write(inbox.dir().join("0-shadow.request.json"), serde_json::to_vec(&shadow).unwrap()).unwrap();
+        let engine = Engine::new(crate::testing::session());
+        let result = engine.call(
+            "project_inbox_answer",
+            json!({"project":ws.root,"id":id,"allow":true,"always":true}),
+            CallOptions::new(Caller::Agent).with_consent(crate::Consent::Granted),
+        );
+        assert_eq!(result.unwrap_err().code, ErrorCode::NoPermission);
+        assert!(!inbox.dir().join(format!("{id}.answer.json")).exists());
+        assert!(inbox.pending().iter().any(|r| r.id == id && r.kind == RequestKind::Approval));
+    }
+
+    #[test]
+    fn agents_cannot_answer_approvals_or_loosen_asset_choices() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Game", "A game", TargetRef::None).unwrap();
+        let e = Engine::new(crate::testing::session());
+        for caller in [Caller::Agent, Caller::Mcp] {
+            let call = |id: &str, params: Value| e.call(id, params, CallOptions::new(caller).with_consent(crate::Consent::Granted));
+            let inbox = Inbox::new(ws.inbox_dir());
+            let id = inbox.post(RequestKind::Approval, "Spend?", "", vec![], false, Some("assets".into())).unwrap();
+            assert_eq!(
+                call("project_inbox_answer", json!({"project": ws.root, "id":id, "allow":true, "always":true})).unwrap_err().code,
+                ErrorCode::NoPermission
+            );
+            assert!(inbox.pending().iter().any(|q| q.id == id));
+            let question = inbox.post(RequestKind::Question, "Which color?", "", vec![], true, None).unwrap();
+            call("project_inbox_answer", json!({"project":ws.root,"id":question,"text":"Blue"})).unwrap();
+            let before = std::fs::read(ws.root.join("craft.json")).unwrap();
+            assert_eq!(call("project_assets_budget", json!({"project":ws.root,"budget_usd":10.0})).unwrap_err().code, ErrorCode::NoPermission);
+            assert_eq!(call("project_assets_allow", json!({"project":ws.root,"allow":true})).unwrap_err().code, ErrorCode::NoPermission);
+            assert_eq!(std::fs::read(ws.root.join("craft.json")).unwrap(), before);
+            call("project_assets_budget", json!({"project":ws.root,"budget_usd":1.0})).unwrap();
+            call("project_assets_allow", json!({"project":ws.root,"allow":false})).unwrap();
+        }
+        for caller in [Caller::Ui, Caller::Cli] {
+            let options = || CallOptions::new(caller).with_consent(crate::Consent::Granted);
+            e.call("project_assets_budget", json!({"project":ws.root,"budget_usd":10.0}), options()).unwrap();
+            e.call("project_assets_allow", json!({"project":ws.root,"allow":true}), options()).unwrap();
+            let inbox = Inbox::new(ws.inbox_dir());
+            let id = inbox.post(RequestKind::Approval, "Spend?", "", vec![], false, None).unwrap();
+            e.call("project_inbox_answer", json!({"project":ws.root,"id":id,"allow":true}), options()).unwrap();
+            assert!(!inbox.pending().iter().any(|q| q.id == id));
+        }
+    }
+
+    #[test]
+    fn permission_checks_use_the_persons_choices_saved_while_waiting_for_the_lock() {
+        use std::time::Duration;
+        for approvals in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::create(d.path(), "Game", "A game", TargetRef::None).unwrap();
+            ws.set_person(|m| {
+                m.asset_budget_usd = 5.0;
+                m.approvals.insert(ActionKind::Publish, Approval::Allow);
+            })
+            .unwrap();
+            let held = craft_anything_platform::fs::open_lock_file(&ws.root.join(crate::workspace::MANIFEST_LOCK), true).unwrap();
+            held.try_lock().unwrap();
+            let copy = ws.clone();
+            let (started, ready) = std::sync::mpsc::channel();
+            let (done, received) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let e = Engine::new(crate::testing::session());
+                started.send(()).unwrap();
+                let (id, params) = if approvals {
+                    ("project_approvals_set", json!({"project":copy.root,"kind":"publish","mode":"ask"}))
+                } else {
+                    ("project_assets_budget", json!({"project":copy.root,"budget_usd":4.0}))
+                };
+                done.send(e.call(id, params, CallOptions::new(Caller::Agent).with_consent(crate::Consent::Granted))).unwrap();
+            });
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(received.recv_timeout(Duration::from_millis(150)).is_err());
+            ws.manifest.asset_budget_usd = 1.0;
+            ws.manifest.approvals.insert(ActionKind::Publish, Approval::Refuse);
+            std::fs::write(ws.root.join("craft.json"), serde_json::to_vec_pretty(&ws.manifest).unwrap()).unwrap();
+            let expected = std::fs::read(ws.root.join("craft.json")).unwrap();
+            drop(held);
+            let result = received.recv_timeout(Duration::from_secs(3)).unwrap();
+            writer.join().unwrap();
+            assert_eq!(result.unwrap_err().code, ErrorCode::NoPermission);
+            assert_eq!(std::fs::read(ws.root.join("craft.json")).unwrap(), expected);
+        }
+    }
+
     use super::*;
     use crate::inbox::RequestKind;
     use crate::workspace::TargetRef;
