@@ -65,6 +65,9 @@ impl CraftApp {
         }
         // A Start uses only confirmed role choices, then follows the existing planning path.
         if self.roles_saving() {
+            self.start_after_pictures = None;
+            self.ghidra.start_after = None;
+            self.engine_flow.start_after = false;
             self.start_after_roles = Some(draft);
             return;
         }

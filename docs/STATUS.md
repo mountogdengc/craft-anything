@@ -6,6 +6,37 @@ workspace clippy, layers, fmt and the secret scan of all history were clean. Chi
 
 ## What works, and how it was checked
 
+### Backend settings remain stable while workers finish (R5.8)
+
+Backend refreshes and model/options results share an ordered snapshot, so an older result
+cannot restore superseded settings. Writes for one backend serialize and coalesce queued
+choices; only the matching job settles its controls. A removed backend reports a failed
+model save. Related model/options/role values come from one hub configuration view.
+
+Builder/extractor choices save one at a time and keep the latest queued choice per role.
+Settings shows pending choices separately from confirmed roles. Start waits until saves
+finish, and a stale save result requires a fresh authoritative role read before it can
+resume. A failed role save cancels deferred Starts while other valid queued choices still
+save. Editing the Make draft or refusing its pictures cancels the waiting Start; accepted
+pictures update it. Normal Start continues through required native planning preparation.
+
+Windows validation passed 224 distinct scoped tests, with one existing live-clipboard test
+ignored because it replaces the system clipboard. Coverage includes all UI unit tests,
+affected settings/Start smoke checks, UI planning/parity, planned rebuild/readiness/no-write
+regressions, locked workspace/feed saves and planning storage/session integrations. The UI
+unit group is broader than one settings test because the shared result controller also
+handles project creation and picture checks. Six important independent-review findings
+were reproduced and fixed with regressions. Desktop debug build, strict UI all-target
+Clippy, formatting, layers, locks and source secrets passed.
+
+Native planning, environment-key handling, approval/run-mode guards, live-answer updates
+and locked writer implementations are unchanged. Manifest 6, feed 5 and planning 1 remain;
+no new dependencies, unsafe code, tools or schemas. No full workspace suite, live providers/
+agents, saved user projects, desktop acceptance, release packaging or native Unix run was
+used. CLI source is unchanged, so its helper build was not repeated; L0-L2 and tool/schema
+definitions are unchanged, so WebAssembly and generators were not rerun. Agent rediscovery
+is deferred to a separate batch.
+
 ### Approval waiting status and CLI progress (R5.8)
 
 An unanswered question or approval card takes precedence over the current/last action label.

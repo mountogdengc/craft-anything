@@ -4,6 +4,16 @@ Mistakes made while building this project, what they cost, and the rule that pre
 Read this before your first change; add to it when you make a new mistake worth not repeating.
 Keep entries short: what happened, then the rule.
 
+## Ordered settings workers
+
+**Read order did not guarantee write order.** Concurrent saves for the same backend could
+commit an older choice last. Serialize those writes, keep pending indicators separate from
+confirmed roles, and require an authoritative role read before resuming Start after a stale
+save result. Save queued roles individually so one failure cannot discard another choice.
+
+**A test drained only visible work.** Jobs::busy ignores hidden settings workers. Regression
+helpers must wait for all running jobs before asserting saved state or error delivery.
+
 ## Live progress and background answers
 
 **The status label trusted a stale local approval card.** An answer from another CLI was safe

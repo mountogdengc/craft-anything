@@ -49,12 +49,12 @@ Jobs::next_id provides a floor for stale role reads. Model-save jobs are tracked
 
 ## Task 2: preservation, review and draft PR
 
-- [ ] Run backend/model/role/headless smoke groups and affected Start tests, plus planning
+- [x] Run backend/model/role/headless smoke groups and affected Start tests, plus planning
   view/parity, required readiness/no-write, live answer refresh and locked feed/workspace seams.
-- [ ] CLI/desktop builds as required, strict touched-crate Clippy, fmt, layers, locks, secrets;
+- [x] CLI/desktop builds as required, strict touched-crate Clippy, fmt, layers, locks, secrets;
   no repeated wasm/generators unless L0-L2 or tool/schema definitions change.
-- [ ] One independent whole-branch review; fix important findings in one RED-to-GREEN pass.
-- [ ] Update roadmap/STATUS/pitfalls as needed and local devlog. Commit and push named branch,
+- [x] One independent whole-branch review; fix important findings in one RED-to-GREEN pass.
+- [x] Update roadmap/STATUS/pitfalls as needed and local devlog. Commit and push named branch,
   then open a draft PR into main; leave it unmerged and report exact validation omissions.
 
 ## Execution record
@@ -66,3 +66,17 @@ share result/job ordering, so they are one cohesive implementation task rather t
 concurrent edits to the same controller. The sibling craftrules AGENTS.md remains absent.
 
 Task 1 evidence: original model picker smoke passed; nine ordering/role unit failures and both deferred-Start failures were observed before implementation. The role-floor guard was temporarily backed out to prove its regression, then restored. Four additional fork handoff regressions exposed edited drafts, checked/refused pictures and queued role display reverting; all pass after adaptation. Focused groups: 14 backend, 2 picture, 2 Start and 6 parity tests pass. Snapshot model/options/roles come from one hub configuration view. Native writer and planning implementations are unchanged.
+
+Task 2 evidence: 224 distinct scoped tests pass; one existing live-clipboard test is ignored.
+Desktop build, strict UI all-target Clippy, fmt/layers/locks/secrets pass. CLI source was not
+changed, so its helper build was not repeated. No L0-L2/tool/schema changes require wasm or
+generators. The one independent whole-branch review found six important issues: stale role
+confirmation before Start, concurrent model writes, removed-backend false success, pending
+role indicators, dropped unattempted roles after failure, and competing picture/role Start
+handoffs. Six regressions reproduced them; fixes pass the focused 20-test backend group and
+the affected preservation checks. A corrected helper drains hidden workers too; backing out
+the removed-backend check demonstrated a real behavioral failure, then passed restored.
+The parity inventory excludes immutable queries and crate-visible helpers consistently with
+its existing scanner; its two new scanned private helpers have plumbing rows. No re-review
+or full workspace/live/native Unix/manual desktop acceptance was run. Documentation and the
+review fix commit are delivered on the named branch in a draft PR, left unmerged.

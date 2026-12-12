@@ -244,16 +244,7 @@ impl CraftApp {
     /// Use `model` for an AI from now on.
     pub fn set_model(&mut self, name: &str, model: &str) {
         self.model_picker = None;
-        if let Some(state) = self.model_tuning.get_mut(name) {
-            state.saving = true;
-        }
-        let (hub, name, model) = (self.hub.clone(), name.to_string(), model.to_string());
-        let backend = name.clone();
-        let job = self.jobs.spawn(tr("Change an AI's model"), false, move |_| {
-            let result = hub.set_model(&name, &model).map(|_| crate::read_backends(&hub));
-            Ok(crate::Done::ModelChanged { name, result })
-        });
-        self.model_save_jobs.insert(backend, job);
+        self.queue_model_save(name, crate::ModelSave::Model(model.to_string()));
     }
 
     /// Populate the persistent model controls on a worker, once for each backend/model pair.
@@ -278,16 +269,46 @@ impl CraftApp {
     }
 
     pub fn set_model_options(&mut self, params: craft_anything_ai::model_options::SetModelOptions) {
-        if let Some(state) = self.model_tuning.get_mut(&params.backend) {
+        let backend = params.backend.clone();
+        self.queue_model_save(&backend, crate::ModelSave::Options(params));
+    }
+
+    /// Coalesce queued model/context choices while one write for the backend runs.
+    fn queue_model_save(&mut self, name: &str, request: crate::ModelSave) {
+        if let Some(state) = self.model_tuning.get_mut(name) {
             state.saving = true;
         }
+        let queue = self.model_saves_waiting.entry(name.to_string()).or_default();
+        queue.retain(|older| std::mem::discriminant(older) != std::mem::discriminant(&request));
+        queue.push_back(request);
+        self.save_next_model(name);
+    }
+
+    pub(crate) fn save_next_model(&mut self, backend: &str) {
+        if self.model_save_jobs.contains_key(backend) {
+            return;
+        }
+        let Some(request) = self.model_saves_waiting.get_mut(backend).and_then(|queue| queue.pop_front()) else {
+            return;
+        };
+        if self.model_saves_waiting.get(backend).is_some_and(|queue| queue.is_empty()) {
+            self.model_saves_waiting.remove(backend);
+        }
         let hub = self.hub.clone();
-        let backend = params.backend.clone();
-        let job = self.jobs.spawn(tr("Set model options"), false, move |_| {
-            let result = hub.set_model_options(&params).map(|_| crate::read_backends(&hub));
-            Ok(crate::Done::ModelOptionsSaved { result })
-        });
-        self.model_save_jobs.insert(backend, job);
+        let name = backend.to_string();
+        let job = match request {
+            crate::ModelSave::Model(model) => self.jobs.spawn(tr("Change an AI's model"), false, move |_| {
+                let result = hub.set_model(&name, &model).and_then(|saved| {
+                    if saved { Ok(crate::read_backends(&hub)) } else { Err(craft_anything_engine::evidence::ToolError::invalid("The AI backend was removed.")) }
+                });
+                Ok(crate::Done::ModelChanged { name, result })
+            }),
+            crate::ModelSave::Options(params) => self.jobs.spawn(tr("Set model options"), false, move |_| {
+                let result = hub.set_model_options(&params).map(|_| crate::read_backends(&hub));
+                Ok(crate::Done::ModelOptionsSaved { result })
+            }),
+        };
+        self.model_save_jobs.insert(backend.to_string(), job);
     }
 
     /// How hard a Claude AI thinks from now on.

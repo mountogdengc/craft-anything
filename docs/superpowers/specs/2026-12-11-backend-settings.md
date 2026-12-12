@@ -28,3 +28,10 @@ affected planning/save seams. No full workspace suite, live providers/agents, us
 desktop automation, release packaging or native Unix acceptance.
 
 Preservation detail: an edited Make draft cancels a deferred Start. Checked pictures update the captured role-waiting draft; refused pictures cancel it. Intermediate role results retain the latest queued dropdown choice while that choice saves. Read related model/options/role values from the same hub configuration view.
+
+Review adaptation: serialize/coalesce model and option writes per backend, report a removed
+backend as failure, and save one queued role per worker so an invalid choice cannot discard
+another. Keep pending role indicators separate from confirmed builder/extractor values. If
+a role-save result is older than the latest snapshot, wait for a tracked authoritative read
+before resuming Start. A role failure cancels every pending Start handoff. Preserve existing
+cross-client hub semantics; broader configuration concurrency is outside this UI batch.

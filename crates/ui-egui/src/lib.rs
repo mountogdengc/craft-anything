@@ -144,6 +144,12 @@ pub enum Route {
     Silent,
 }
 
+/// A queued model or context change, serialized with other writes to that backend.
+enum ModelSave {
+    Model(String),
+    Options(craft_anything_ai::model_options::SetModelOptions),
+}
+
 /// One ordered, complete backend settings read returned by a worker.
 pub struct BackendSnapshot {
     read: u64,
@@ -481,8 +487,10 @@ pub struct CraftApp {
     /// The backend chosen to take a game's files out in Deep mode, if any.
     pub extractor: Option<String>,
     /// Latest role choices waiting for the single in-flight settings save.
-    roles_wanted: Vec<(craft_anything_ai::Role, Option<String>)>,
+    roles_wanted: std::collections::VecDeque<(craft_anything_ai::Role, Option<String>)>,
     roles_job: Option<u64>,
+    roles_confirming: bool,
+    roles_current: Option<(craft_anything_ai::Role, Option<String>)>,
     /// A Home Start waiting for confirmed role choices.
     start_after_roles: Option<state::MakeDraft>,
     /// Reads from older jobs cannot replace roles after this save boundary.
@@ -491,6 +499,7 @@ pub struct CraftApp {
     backends_read: u64,
     /// Only the current save for a backend may settle its model controls.
     model_save_jobs: std::collections::BTreeMap<String, u64>,
+    model_saves_waiting: std::collections::BTreeMap<String, std::collections::VecDeque<ModelSave>>,
     pub detected: Option<Vec<Detected>>,
     /// Why an expected coding agent may be missing, from the last scan.
     pub detect_hints: Vec<craft_anything_ai::detect::DetectHint>,
@@ -630,12 +639,15 @@ impl CraftApp {
             folder_inputs: Default::default(),
             builder: None,
             extractor: None,
-            roles_wanted: Vec::new(),
+            roles_wanted: Default::default(),
             roles_job: None,
+            roles_confirming: false,
+            roles_current: None,
             start_after_roles: None,
             roles_floor: 0,
             backends_read: 0,
             model_save_jobs: Default::default(),
+            model_saves_waiting: Default::default(),
             detected: None,
             detect_hints: Vec::new(),
             detecting: false,
@@ -1307,30 +1319,60 @@ impl CraftApp {
     pub fn set_role(&mut self, role: craft_anything_ai::Role, name: Option<String>) {
         match self.roles_wanted.iter_mut().find(|(r, _)| *r == role) {
             Some(wanted) => wanted.1 = name,
-            None => self.roles_wanted.push((role, name)),
+            None => self.roles_wanted.push_back((role, name)),
         }
         self.save_roles();
     }
 
     fn save_roles(&mut self) {
-        if self.roles_job.is_some() || self.roles_wanted.is_empty() {
+        if self.roles_job.is_some() {
             return;
         }
-        let (hub, wanted) = (self.hub.clone(), std::mem::take(&mut self.roles_wanted));
+        let Some((role, name)) = self.roles_wanted.pop_front() else {
+            return;
+        };
+        self.roles_current = Some((role, name.clone()));
+        self.roles_confirming = false;
+        let hub = self.hub.clone();
         self.roles_job = Some(self.jobs.spawn(tr("Choose an AI's job"), true, move |_| {
-            for (role, name) in &wanted {
-                hub.set_role(*role, name.as_deref()).map_err(|e| e.message)?;
-            }
+            hub.set_role(role, name.as_deref()).map_err(|error| error.message)?;
             Ok(backends(&hub))
         }));
+    }
+
+    /// Confirm authoritative roles before a waiting Start when the save's snapshot was stale.
+    fn confirm_roles(&mut self) {
+        if self.roles_job.is_some() {
+            return;
+        }
+        let hub = self.hub.clone();
+        self.roles_confirming = true;
+        self.roles_job = Some(self.jobs.spawn("Confirm AI role choices", false, move |_| Ok(backends(&hub))));
     }
 
     pub fn roles_saving(&self) -> bool {
         self.roles_job.is_some() || !self.roles_wanted.is_empty()
     }
 
+    pub(crate) fn role_selection(&self, role: craft_anything_ai::Role) -> Option<&str> {
+        if let Some((_, wanted)) = self.roles_wanted.iter().find(|(pending, _)| *pending == role) {
+            return wanted.as_deref();
+        }
+        if let Some((pending, wanted)) = &self.roles_current
+            && *pending == role
+        {
+            return wanted.as_deref();
+        }
+        match role {
+            craft_anything_ai::Role::Builder => self.builder.as_deref(),
+            craft_anything_ai::Role::Extractor => self.extractor.as_deref(),
+            _ => None,
+        }
+    }
+
     /// After a confirmed role save, persist later choices before resuming one waiting Start.
     fn roles_saved_next(&mut self) {
+        self.roles_current = None;
         self.save_roles();
         if !self.roles_saving()
             && let Some(draft) = self.start_after_roles.take()
@@ -1546,9 +1588,9 @@ impl CraftApp {
         let BackendSnapshot { read, backends, builder, extractor, options, replaced } = snapshot;
         if read < self.backends_read {
             if roles_saved {
-                self.roles_saved_next();
+                self.save_roles();
                 if !self.roles_saving() {
-                    self.refresh_backends();
+                    self.confirm_roles();
                 }
             }
             return false;
@@ -1559,12 +1601,8 @@ impl CraftApp {
         }
         self.backends = backends;
         if roles_saved || (!self.roles_saving() && job >= self.roles_floor) {
-            if !self.roles_wanted.iter().any(|(role, _)| *role == craft_anything_ai::Role::Builder) {
-                self.builder = builder;
-            }
-            if !self.roles_wanted.iter().any(|(role, _)| *role == craft_anything_ai::Role::Extractor) {
-                self.extractor = extractor;
-            }
+            self.builder = builder;
+            self.extractor = extractor;
         }
         self.backend_options = options;
         self.program_replaced = replaced;
@@ -1591,9 +1629,12 @@ impl CraftApp {
         let model_save = self.model_save_jobs.iter().find_map(|(name, id)| (*id == job).then(|| name.clone()));
         if let Some(name) = &model_save {
             self.model_save_jobs.remove(name);
+            self.save_next_model(name);
+            let waiting = self.model_save_jobs.contains_key(name);
             if let Some(state) = self.model_tuning.get_mut(name) {
-                state.saving = false;
-                if let Some(options) = self.backend_options.get(name)
+                state.saving = waiting;
+                if !waiting
+                    && let Some(options) = self.backend_options.get(name)
                     && options.cli_model == state.cli_model
                 {
                     state.context = options.cli_context;
@@ -1601,7 +1642,9 @@ impl CraftApp {
             }
         }
         let roles_saved = self.roles_job == Some(job);
+        let was_confirming = roles_saved && self.roles_confirming;
         if roles_saved {
+            self.roles_confirming = false;
             self.roles_job = None;
             self.roles_floor = self.jobs.next_id();
         }
@@ -1621,9 +1664,13 @@ impl CraftApp {
             Err(e) => {
                 if roles_saved {
                     self.start_after_roles = None;
+                    self.start_after_pictures = None;
+                    self.ghidra.start_after = None;
+                    self.engine_flow.start_after = false;
+                    self.roles_current = None;
                     self.save_roles();
-                    if !self.roles_saving() {
-                        self.refresh_backends();
+                    if !self.roles_saving() && !was_confirming {
+                        self.confirm_roles();
                     }
                 }
                 if let Some(agent) = checked_agent {
@@ -1773,7 +1820,7 @@ impl CraftApp {
             }
             Done::ModelChanged { name, result } => match result {
                 Ok(snapshot) => {
-                    if self.apply_backends(snapshot, job, false) && model_save.as_deref() == Some(name.as_str()) {
+                    if self.apply_backends(snapshot, job, false) && model_save.as_deref() == Some(name.as_str()) && !self.model_save_jobs.contains_key(&name) {
                         self.model_tuning.remove(&name);
                     }
                 }
@@ -2344,6 +2391,10 @@ mod backend_stability_tests {
     /// result construction both run through the same path as Settings; no race timing is needed.
     fn take_last_job(app: &mut CraftApp) -> jobs::Finished<Done> {
         let job = app.jobs.list.last().unwrap().id;
+        take_job(app, job)
+    }
+
+    fn take_job(app: &mut CraftApp, job: u64) -> jobs::Finished<Done> {
         let started = Instant::now();
         loop {
             let mut picked = None;
@@ -2375,6 +2426,136 @@ mod backend_stability_tests {
         ModelTuningDraft { backend: "Copilot".into(), cli_model: None, choices: None, context: Some(context), saving: false, error: None }
     }
 
+    fn drain_jobs(app: &mut CraftApp) {
+        let started = Instant::now();
+        while app.jobs.running().next().is_some() {
+            for result in app.jobs.poll() {
+                app.handle_done(result);
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "settings jobs did not settle");
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn review_pending_role_buttons_follow_set_role_without_changing_confirmed_roles() {
+        use craft_anything_ai::Role;
+        let mut app = configured_app();
+        app.builder = Some("Copilot".into());
+        app.set_role(Role::Builder, Some("First".into()));
+        app.set_role(Role::Builder, Some("Second".into()));
+        assert_eq!(app.role_selection(Role::Builder), Some("Second"), "the Settings indicator must show the latest submitted choice");
+        assert_eq!(app.builder.as_deref(), Some("Copilot"), "pending UI choice is not yet authoritative for Start");
+        drain_jobs(&mut app);
+    }
+
+    #[test]
+    fn review_overlapping_model_writes_are_serialized_and_keep_the_latest_choice() {
+        let mut app = configured_app();
+        let engine = app.engine.clone();
+        let guard = engine.session();
+        app.set_model("First", "intermediate");
+        app.set_model("First", "superseded");
+        app.set_model("First", "newest");
+        let workers = app.jobs.list.iter().filter(|job| job.title == "Change an AI's model").count();
+        drop(guard);
+        assert_eq!(workers, 1, "newer writes must wait for the in-flight write, not race it");
+        drain_jobs(&mut app);
+        assert_eq!(app.hub.backends().iter().find(|b| b.name == "First").unwrap().model, "newest");
+        assert_eq!(shown_model(&app, "First"), "newest");
+    }
+
+    #[test]
+    fn review_a_removed_backend_model_save_reports_failure() {
+        let mut app = configured_app();
+        app.hub.remove_backend("First").unwrap();
+        app.set_model("First", "new-model");
+        drain_jobs(&mut app);
+        assert!(app.state.toasts.iter().any(|(text, error)| *error && text.contains("removed")), "Ok(false) is not a saved model");
+    }
+
+    #[test]
+    fn review_a_failed_queued_role_does_not_drop_another_valid_role_choice() {
+        use craft_anything_ai::Role;
+        let mut app = configured_app();
+        app.set_role(Role::Builder, Some("Copilot".into()));
+        let first = take_last_job(&mut app);
+        app.set_role(Role::Builder, Some("No such AI".into()));
+        app.set_role(Role::Extractor, Some("Second".into()));
+        app.handle_done(first);
+        drain_jobs(&mut app);
+        assert_eq!(app.hub.chosen(Role::Extractor).as_deref(), Some("Second"), "the unattempted valid choice must still be saved");
+        assert!(app.state.toasts.iter().any(|(_, error)| *error));
+    }
+
+    #[test]
+    fn review_a_role_failure_cancels_both_role_and_picture_start_handoffs() {
+        use craft_anything_ai::Role;
+        let mut app = configured_app();
+        app.pending_make_checks = 1;
+        app.state.make.request = "A notes app".into();
+        app.start_make();
+        assert!(app.start_after_pictures.is_some());
+        app.set_role(Role::Extractor, Some("No such AI".into()));
+        app.start_make();
+        drain_jobs(&mut app);
+        assert!(app.start_after_pictures.is_none() && app.start_after_roles.is_none(), "no earlier Start may survive a failed role save");
+        assert!(app.creating.is_none());
+        assert_eq!(app.state.make.request, "A notes app");
+    }
+
+    #[test]
+    fn review_a_stale_successful_builder_save_waits_for_confirmed_roles_before_start() {
+        use craft_anything_ai::{
+            BackendKind, Role,
+            rebuild::{RunSet, StandIns},
+        };
+        let mut app = configured_app();
+        app.hub
+            .add_backend(
+                BackendConfig {
+                    name: "Replacement".into(),
+                    kind: BackendKind::AgentCli,
+                    model: "claude-code".into(),
+                    base_url: None,
+                    ssh_host: None,
+                    enabled: true,
+                },
+                None,
+            )
+            .unwrap();
+        app.handle_done(jobs::Finished { job: 0, result: Ok(backends(&app.hub)) });
+        app.builder = Some("Copilot".into());
+        let dir = tempfile::tempdir().unwrap();
+        app.settings.projects_dir = Some(dir.path().to_path_buf());
+        let fake = StandIns::new();
+        let mut starter = fake.starter();
+        let observed = Arc::new(craft_anything_platform::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let seen = observed.clone();
+        app.runs = RunSet::new(1).with_starter(Box::new(move |hub, ws, opts: craft_anything_ai::rebuild::RunOptions| {
+            seen.lock().unwrap().push(opts.backend.clone());
+            starter(hub, ws, opts)
+        }));
+        app.set_role(Role::Builder, Some("Replacement".into()));
+        let saved = take_last_job(&mut app);
+        app.state.make.request = "A notes app".into();
+        app.start_make();
+        let newer = backends(&app.hub);
+        app.handle_done(jobs::Finished { job: 0, result: Ok(newer) });
+        assert_eq!(app.builder.as_deref(), Some("Copilot"), "a pending role save still protects the confirmed value");
+        app.handle_done(saved);
+        assert!(app.creating.is_none(), "a stale role result must not resume Start with the old builder");
+        let started = Instant::now();
+        while observed.lock().unwrap().is_empty() {
+            for result in app.jobs.poll() {
+                app.handle_done(result);
+            }
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        assert_eq!(*observed.lock().unwrap(), vec![Some("Replacement".into())]);
+    }
+
     #[test]
     fn a_waiting_start_is_cancelled_if_its_make_draft_changes() {
         let mut app = configured_app();
@@ -2398,12 +2579,12 @@ mod backend_stability_tests {
         snapshot.extractor = Some("First".into());
         app.extractor = Some("Second".into());
         app.roles_job = Some(90);
-        app.roles_wanted.push((Role::Extractor, Some("Second".into())));
+        app.roles_wanted.push_back((Role::Extractor, Some("Second".into())));
         let engine = app.engine.clone();
         let guard = engine.session();
         app.handle_done(jobs::Finished { job: 90, result: Ok(Done::Backends(snapshot)) });
         drop(guard);
-        assert_eq!(app.extractor.as_deref(), Some("Second"), "the intermediate save cannot restore the older dropdown choice");
+        assert_eq!(app.role_selection(craft_anything_ai::Role::Extractor), Some("Second"), "the intermediate save cannot restore the older dropdown choice");
     }
 
     #[test]
@@ -2497,11 +2678,11 @@ mod backend_stability_tests {
         let old = take_last_job(&mut app);
         app.model_tuning.get_mut("Copilot").unwrap().context = Some(Standard);
         app.set_model_options(options(Standard));
-        let new = take_last_job(&mut app);
-
         app.handle_done(old);
         assert!(app.model_tuning["Copilot"].saving, "the newer worker still owns the controls");
         assert_eq!(app.model_tuning["Copilot"].context, Some(Standard));
+        let job = *app.model_save_jobs.get("Copilot").unwrap();
+        let new = take_job(&mut app, job);
         app.handle_done(new);
         assert!(!app.model_tuning["Copilot"].saving);
         assert_eq!(app.model_tuning["Copilot"].context, Some(Standard));

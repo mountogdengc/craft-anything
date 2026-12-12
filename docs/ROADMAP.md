@@ -736,7 +736,7 @@ complete while required checks or planned work remain unresolved.
 - [x] Backport approval waiting status and consistent CLI/ACP progress (#2849, #2901),
       preserving native planning, agent approval guards and locked saves.
       — claimed: Codex, branch bugfix/r5.8-run-status-20261211
-- [ ] Backport backend settings stability: ordered snapshots/model-option results and queued
+- [x] Backport backend settings stability: ordered snapshots/model-option results and queued
       role saves that gate Start, preserving native planning and locked project saves.
       — claimed: Codex, branch bugfix/r5.8-backend-settings-20261211
 - [ ] Rediscover coding agents after restart on the ordered-settings foundation (#2848);
