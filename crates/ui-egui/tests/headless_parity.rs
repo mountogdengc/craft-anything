@@ -147,6 +147,9 @@ const ACTIONS: &[Action] = &[
 /// `CraftApp` methods that aren't person-facing actions: callbacks, polling, drawing, helpers.
 #[rustfmt::skip]
 const PLUMBING: &[(&str, &str)] = &[
+    ("save_roles", "part of set_role: saves queued role choices in order"),
+    ("roles_saved_next", "continues confirmed role saves and the unchanged Start path"),
+    ("apply_backends", "applies ordered settings results to the view"),
     ("load_agent_model_catalog", "worker dispatch shared by the model picker and its reload action"),
     ("check_backend_keys", "a worker that fills the saved-key status rows"),
     ("stuck_banner", "draws what the lock watchdog found; `sync::problems` and its log are the headless side"),

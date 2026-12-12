@@ -37,15 +37,15 @@ gate apply_backends(snapshot, job, roles_saved) -> bool. Queue roles through exi
 set_role; roles_saved_next/roles_saving manage in-flight state and deferred MakeDraft.
 Jobs::next_id provides a floor for stale role reads. Model-save jobs are tracked per backend.
 
-- [ ] Run an existing model/options headless baseline. Add controlled result-order and role/
+- [x] Run an existing model/options headless baseline. Add controlled result-order and role/
   Start regressions, with valid fixtures for the old interface; observe behavioral failures.
-- [ ] Introduce the typed snapshot and common result-order gate. Model/option jobs return
+- [x] Introduce the typed snapshot and common result-order gate. Model/option jobs return
   snapshots and only the matching save clears its busy state. Keep key-result guards intact.
-- [ ] Queue/deduplicate role choices, saving one at a time. Gate start_make before build
+- [x] Queue/deduplicate role choices, saving one at a time. Gate start_make before build
   preparation, resume exactly once after confirmation, and cancel a deferred start on failure.
-- [ ] Ignore role values from reads started below the completed-save job floor. Exercise
+- [x] Ignore role values from reads started below the completed-save job floor. Exercise
   newer/older snapshots, save failures, choice replacement and planning entry with stand-ins.
-- [ ] Run affected regressions to green and commit the implementation.
+- [x] Run affected regressions to green and commit the implementation.
 
 ## Task 2: preservation, review and draft PR
 
@@ -64,3 +64,5 @@ agent rediscovery. Implementation is inline, as in earlier batches; shell-only l
 are replaced by PowerShell command/result logs on this Windows host. These settings changes
 share result/job ordering, so they are one cohesive implementation task rather than separate
 concurrent edits to the same controller. The sibling craftrules AGENTS.md remains absent.
+
+Task 1 evidence: original model picker smoke passed; nine ordering/role unit failures and both deferred-Start failures were observed before implementation. The role-floor guard was temporarily backed out to prove its regression, then restored. Four additional fork handoff regressions exposed edited drafts, checked/refused pictures and queued role display reverting; all pass after adaptation. Focused groups: 14 backend, 2 picture, 2 Start and 6 parity tests pass. Snapshot model/options/roles come from one hub configuration view. Native writer and planning implementations are unchanged.

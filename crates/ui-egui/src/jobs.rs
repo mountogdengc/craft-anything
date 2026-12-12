@@ -87,6 +87,11 @@ impl<T: Send + 'static> Jobs<T> {
         self.repaint.as_ref()
     }
 
+    /// Boundary for reads begun before a completed role-save job.
+    pub fn next_id(&self) -> u64 {
+        self.next
+    }
+
     /// Run `f` on a new thread. A panic inside it becomes an error result, never a crash.
     pub fn spawn(&mut self, title: impl Into<String>, visible: bool, f: impl FnOnce(&JobCtx) -> Result<T, String> + Send + 'static) -> u64 {
         let id = self.next;

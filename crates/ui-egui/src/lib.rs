@@ -144,6 +144,16 @@ pub enum Route {
     Silent,
 }
 
+/// One ordered, complete backend settings read returned by a worker.
+pub struct BackendSnapshot {
+    read: u64,
+    backends: Vec<BackendConfig>,
+    builder: Option<String>,
+    extractor: Option<String>,
+    options: std::collections::BTreeMap<String, craft_anything_ai::BackendOptions>,
+    replaced: std::collections::BTreeMap<String, String>,
+}
+
 /// What a worker hands back to the UI thread.
 pub enum Done {
     Tool {
@@ -161,14 +171,7 @@ pub enum Done {
     AgentConnection(String, Result<String, String>),
     /// The configured backends, the ones chosen to build with and to extract with, and each one's
     /// options.
-    Backends(
-        Vec<BackendConfig>,
-        Option<String>,
-        Option<String>,
-        std::collections::BTreeMap<String, craft_anything_ai::BackendOptions>,
-        /// `AiHub::replaced_programs`: saved programs that are gone, and what runs instead.
-        std::collections::BTreeMap<String, String>,
-    ),
+    Backends(BackendSnapshot),
     /// The models an AI can be set to (Settings → AI's model picker).
     ModelChoices {
         name: String,
@@ -186,12 +189,10 @@ pub enum Done {
     },
     ModelChanged {
         name: String,
-        model: String,
-        result: Result<craft_anything_ai::BackendOptions, ToolError>,
+        result: Result<BackendSnapshot, ToolError>,
     },
     ModelOptionsSaved {
-        params: craft_anything_ai::model_options::SetModelOptions,
-        result: Result<(), ToolError>,
+        result: Result<BackendSnapshot, ToolError>,
     },
     Picked {
         pick: Pick,
@@ -479,6 +480,17 @@ pub struct CraftApp {
     pub builder: Option<String>,
     /// The backend chosen to take a game's files out in Deep mode, if any.
     pub extractor: Option<String>,
+    /// Latest role choices waiting for the single in-flight settings save.
+    roles_wanted: Vec<(craft_anything_ai::Role, Option<String>)>,
+    roles_job: Option<u64>,
+    /// A Home Start waiting for confirmed role choices.
+    start_after_roles: Option<state::MakeDraft>,
+    /// Reads from older jobs cannot replace roles after this save boundary.
+    roles_floor: u64,
+    /// Newest settings snapshot already shown, regardless of worker completion order.
+    backends_read: u64,
+    /// Only the current save for a backend may settle its model controls.
+    model_save_jobs: std::collections::BTreeMap<String, u64>,
     pub detected: Option<Vec<Detected>>,
     /// Why an expected coding agent may be missing, from the last scan.
     pub detect_hints: Vec<craft_anything_ai::detect::DetectHint>,
@@ -618,6 +630,12 @@ impl CraftApp {
             folder_inputs: Default::default(),
             builder: None,
             extractor: None,
+            roles_wanted: Vec::new(),
+            roles_job: None,
+            start_after_roles: None,
+            roles_floor: 0,
+            backends_read: 0,
+            model_save_jobs: Default::default(),
             detected: None,
             detect_hints: Vec::new(),
             detecting: false,
@@ -1287,11 +1305,39 @@ impl CraftApp {
 
     /// Choose the backend that builds or extracts (`None`: its default).
     pub fn set_role(&mut self, role: craft_anything_ai::Role, name: Option<String>) {
-        let hub = self.hub.clone();
-        self.jobs.spawn(tr("Choose an AI's job"), true, move |_| {
-            hub.set_role(role, name.as_deref()).map_err(|e| e.message)?;
+        match self.roles_wanted.iter_mut().find(|(r, _)| *r == role) {
+            Some(wanted) => wanted.1 = name,
+            None => self.roles_wanted.push((role, name)),
+        }
+        self.save_roles();
+    }
+
+    fn save_roles(&mut self) {
+        if self.roles_job.is_some() || self.roles_wanted.is_empty() {
+            return;
+        }
+        let (hub, wanted) = (self.hub.clone(), std::mem::take(&mut self.roles_wanted));
+        self.roles_job = Some(self.jobs.spawn(tr("Choose an AI's job"), true, move |_| {
+            for (role, name) in &wanted {
+                hub.set_role(*role, name.as_deref()).map_err(|e| e.message)?;
+            }
             Ok(backends(&hub))
-        });
+        }));
+    }
+
+    pub fn roles_saving(&self) -> bool {
+        self.roles_job.is_some() || !self.roles_wanted.is_empty()
+    }
+
+    /// After a confirmed role save, persist later choices before resuming one waiting Start.
+    fn roles_saved_next(&mut self) {
+        self.save_roles();
+        if !self.roles_saving()
+            && let Some(draft) = self.start_after_roles.take()
+            && draft == self.state.make
+        {
+            self.start_draft(draft);
+        }
     }
 
     pub fn detect_backends(&mut self) {
@@ -1495,10 +1541,71 @@ impl CraftApp {
 
     // ---- results ----------------------------------------------------------------------------
 
+    /// Apply an ordered settings read, retaining choices whose save is still pending.
+    fn apply_backends(&mut self, snapshot: BackendSnapshot, job: u64, roles_saved: bool) -> bool {
+        let BackendSnapshot { read, backends, builder, extractor, options, replaced } = snapshot;
+        if read < self.backends_read {
+            if roles_saved {
+                self.roles_saved_next();
+                if !self.roles_saving() {
+                    self.refresh_backends();
+                }
+            }
+            return false;
+        }
+        self.backends_read = read;
+        if self.state.backend.as_ref().is_some_and(|n| !backends.iter().any(|c| &c.name == n)) {
+            self.state.backend = None;
+        }
+        self.backends = backends;
+        if roles_saved || (!self.roles_saving() && job >= self.roles_floor) {
+            if !self.roles_wanted.iter().any(|(role, _)| *role == craft_anything_ai::Role::Builder) {
+                self.builder = builder;
+            }
+            if !self.roles_wanted.iter().any(|(role, _)| *role == craft_anything_ai::Role::Extractor) {
+                self.extractor = extractor;
+            }
+        }
+        self.backend_options = options;
+        self.program_replaced = replaced;
+        self.model_tuning.retain(|name, state| {
+            let keep = self.backends.iter().any(|backend| backend.name == *name && craft_anything_ai::model_options::supported(backend))
+                && self.backend_options.get(name).and_then(|options| options.cli_model.as_ref()) == state.cli_model.as_ref();
+            if keep && !state.saving {
+                state.context = self.backend_options.get(name).and_then(|options| options.cli_context);
+            }
+            keep
+        });
+        // Settings shows which backends have a saved key; the list may have changed.
+        self.check_backend_keys();
+        if roles_saved {
+            self.roles_saved_next();
+        }
+        true
+    }
+
     /// Apply a completed background job, reporting failures and accepting picker results only for matching requests.
     fn handle_done(&mut self, done: jobs::Finished<Done>) {
         let job = done.job;
         let checked_agent = self.agent_connection_jobs.remove(&job);
+        let model_save = self.model_save_jobs.iter().find_map(|(name, id)| (*id == job).then(|| name.clone()));
+        if let Some(name) = &model_save {
+            self.model_save_jobs.remove(name);
+            if let Some(state) = self.model_tuning.get_mut(name) {
+                state.saving = false;
+                if let Some(options) = self.backend_options.get(name)
+                    && options.cli_model == state.cli_model
+                {
+                    state.context = options.cli_context;
+                }
+            }
+        }
+        let roles_saved = self.roles_job == Some(job);
+        if roles_saved {
+            self.roles_job = None;
+            self.roles_floor = self.jobs.next_id();
+        }
+
         if self.saving == Some(job) {
             self.saving = None;
         }
@@ -1512,6 +1619,13 @@ impl CraftApp {
         let done = match done.result {
             Ok(d) => d,
             Err(e) => {
+                if roles_saved {
+                    self.start_after_roles = None;
+                    self.save_roles();
+                    if !self.roles_saving() {
+                        self.refresh_backends();
+                    }
+                }
                 if let Some(agent) = checked_agent {
                     self.agent_connections.insert(agent, Some(Err(e.clone())));
                 }
@@ -1592,22 +1706,8 @@ impl CraftApp {
             Done::AgentConnection(name, result) => {
                 self.agent_connections.insert(name, Some(result));
             }
-            Done::Backends(b, builder, extractor, options, replaced) => {
-                if self.state.backend.as_ref().is_some_and(|n| !b.iter().any(|c| &c.name == n)) {
-                    self.state.backend = None;
-                }
-                self.backends = b;
-                self.builder = builder;
-                self.extractor = extractor;
-                self.backend_options = options;
-                self.program_replaced = replaced;
-                self.model_tuning.retain(|name, state| {
-                    self.backends.iter().any(|backend| backend.name == *name && craft_anything_ai::model_options::supported(backend))
-                        && self.backend_options.get(name).and_then(|options| options.cli_model.as_ref()) == state.cli_model.as_ref()
-                });
-                // Settings shows which backends have a saved key; the list may have changed (added,
-                // removed, or read again after a save).
-                self.check_backend_keys();
+            Done::Backends(snapshot) => {
+                self.apply_backends(snapshot, job, roles_saved);
             }
             Done::BackendKeys { request, keys } => {
                 if request == self.backend_keys_request {
@@ -1671,44 +1771,20 @@ impl CraftApp {
                     }
                 }
             }
-            Done::ModelChanged { name, model, result } => match result {
-                Ok(options) => {
-                    if let Some(backend) = self.backends.iter_mut().find(|backend| backend.name == name) {
-                        if backend.kind != craft_anything_ai::BackendKind::AgentCli {
-                            backend.model = model;
-                        }
-                        self.backend_options.insert(name.clone(), options);
+            Done::ModelChanged { name, result } => match result {
+                Ok(snapshot) => {
+                    if self.apply_backends(snapshot, job, false) && model_save.as_deref() == Some(name.as_str()) {
+                        self.model_tuning.remove(&name);
                     }
-                    self.model_tuning.remove(&name);
                 }
-                Err(error) => {
-                    if let Some(state) = self.model_tuning.get_mut(&name) {
-                        state.saving = false;
-                    }
-                    self.toast(error.for_people(), true);
-                }
+                Err(error) => self.toast(error.for_people(), true),
             },
-            Done::ModelOptionsSaved { params, result } => {
-                let current = self.backend_options.get(&params.backend).and_then(|options| options.cli_model.clone());
-                if current == params.expected_cli_model {
-                    if result.is_ok()
-                        && let Some(options) = self.backend_options.get_mut(&params.backend)
-                    {
-                        options.cli_context = params.context;
-                    }
-                    if let Some(state) = self.model_tuning.get_mut(&params.backend) {
-                        state.saving = false;
-                        if result.is_err()
-                            && let Some(options) = self.backend_options.get(&params.backend)
-                        {
-                            state.context = options.cli_context;
-                        }
-                    }
+            Done::ModelOptionsSaved { result } => match result {
+                Ok(snapshot) => {
+                    self.apply_backends(snapshot, job, false);
                 }
-                if let Err(error) = result {
-                    self.toast(error.for_people(), true);
-                }
-            }
+                Err(error) => self.toast(error.for_people(), true),
+            },
             Done::BackendAdded { name, result, choices } => match result {
                 Ok(()) => {
                     if self.server_form.name.trim() == name {
@@ -2096,13 +2172,25 @@ pub fn app_icon(size: f32) -> egui::Image<'static> {
 /// Run an action; a panic is logged and swallowed so one bad action never takes the app down.
 /// The configured backends and the ones chosen to build and to extract (read off the UI thread).
 pub(crate) fn backends(hub: &AiHub) -> Done {
-    Done::Backends(
-        hub.backends(),
-        hub.chosen(craft_anything_ai::Role::Builder),
-        hub.chosen(craft_anything_ai::Role::Extractor),
-        hub.options(),
-        hub.replaced_programs(),
-    )
+    Done::Backends(read_backends(hub))
+}
+
+/// Read backend models, role choices and options from the same configuration view.
+pub(crate) fn read_backends(hub: &AiHub) -> BackendSnapshot {
+    static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let read = READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let config = hub.config();
+    let chosen = |role| {
+        config.roles.get(craft_anything_ai::config::role_key(role)).filter(|name| config.get(name).is_some_and(|backend| backend.config.enabled)).cloned()
+    };
+    BackendSnapshot {
+        read,
+        backends: config.backends.iter().map(|entry| entry.config.clone()).collect(),
+        builder: chosen(craft_anything_ai::Role::Builder),
+        extractor: chosen(craft_anything_ai::Role::Extractor),
+        options: config.backends.iter().map(|entry| (entry.config.name.clone(), entry.options.clone())).collect(),
+        replaced: hub.replaced_programs(),
+    }
 }
 
 impl CraftApp {
@@ -2231,5 +2319,278 @@ pub fn kind_icon(k: TargetKind) -> &'static str {
         TargetKind::Evm => "zap",
         TargetKind::Sqlite => "database",
         TargetKind::Unknown => "file",
+    }
+}
+
+#[cfg(test)]
+mod backend_stability_tests {
+    use super::*;
+
+    fn configured_app() -> CraftApp {
+        let app = demo::app(demo::engine(Mode::Experienced, true));
+        for (name, kind, model) in [
+            ("First", craft_anything_ai::BackendKind::OpenaiCompatible, "first-old"),
+            ("Second", craft_anything_ai::BackendKind::OpenaiCompatible, "second-old"),
+            ("Copilot", craft_anything_ai::BackendKind::AgentCli, "copilot"),
+        ] {
+            app.hub.add_backend(BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, ssh_host: None, enabled: true }, None).unwrap();
+        }
+        let mut app = app;
+        app.handle_done(jobs::Finished { job: 0, result: Ok(backends(&app.hub)) });
+        app
+    }
+
+    /// Hold a real worker result back while a later snapshot is shown. The save itself and the
+    /// result construction both run through the same path as Settings; no race timing is needed.
+    fn take_last_job(app: &mut CraftApp) -> jobs::Finished<Done> {
+        let job = app.jobs.list.last().unwrap().id;
+        let started = Instant::now();
+        loop {
+            let mut picked = None;
+            for finished in app.jobs.poll() {
+                if finished.job == job {
+                    picked = Some(finished);
+                } else {
+                    app.handle_done(finished);
+                }
+            }
+            if let Some(finished) = picked {
+                assert!(finished.result.is_ok());
+                return finished;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "settings worker did not finish");
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+    }
+
+    fn options(context: craft_anything_ai::config::CliContext) -> craft_anything_ai::model_options::SetModelOptions {
+        craft_anything_ai::model_options::SetModelOptions { backend: "Copilot".into(), expected_cli_model: None, context: Some(context) }
+    }
+
+    fn shown_model<'a>(app: &'a CraftApp, name: &str) -> &'a str {
+        &app.backends.iter().find(|backend| backend.name == name).unwrap().model
+    }
+
+    fn tuning(context: craft_anything_ai::config::CliContext) -> ModelTuningDraft {
+        ModelTuningDraft { backend: "Copilot".into(), cli_model: None, choices: None, context: Some(context), saving: false, error: None }
+    }
+
+    #[test]
+    fn a_waiting_start_is_cancelled_if_its_make_draft_changes() {
+        let mut app = configured_app();
+        app.pending_make_checks = 1;
+        app.roles_job = Some(90);
+        app.state.make.request = "Original request".into();
+        app.start_make();
+        assert!(app.start_after_roles.is_some());
+        app.state.make.request = "Edited request".into();
+        app.roles_job = None;
+        app.roles_saved_next();
+        assert!(app.creating.is_none() && app.start_after_pictures.is_none(), "edited Make must not launch or hand off the old draft");
+        assert_eq!(app.state.make.request, "Edited request");
+    }
+
+    #[test]
+    fn a_role_result_keeps_the_newest_queued_role_choice_on_screen() {
+        use craft_anything_ai::Role;
+        let mut app = configured_app();
+        let mut snapshot = read_backends(&app.hub);
+        snapshot.extractor = Some("First".into());
+        app.extractor = Some("Second".into());
+        app.roles_job = Some(90);
+        app.roles_wanted.push((Role::Extractor, Some("Second".into())));
+        let engine = app.engine.clone();
+        let guard = engine.session();
+        app.handle_done(jobs::Finished { job: 90, result: Ok(Done::Backends(snapshot)) });
+        drop(guard);
+        assert_eq!(app.extractor.as_deref(), Some("Second"), "the intermediate save cannot restore the older dropdown choice");
+    }
+
+    #[test]
+    fn snapshots_from_jobs_below_the_role_save_floor_cannot_change_roles() {
+        let mut app = configured_app();
+        app.builder = Some("Copilot".into());
+        app.extractor = Some("Second".into());
+        app.roles_floor = 100;
+        let mut snapshot = read_backends(&app.hub);
+        snapshot.builder = Some("First".into());
+        snapshot.extractor = None;
+        app.handle_done(jobs::Finished { job: 99, result: Ok(Done::Backends(snapshot)) });
+        assert_eq!(app.builder.as_deref(), Some("Copilot"));
+        assert_eq!(app.extractor.as_deref(), Some("Second"));
+    }
+
+    #[test]
+    fn a_model_save_outnumbers_a_refresh_read_before_it() {
+        let mut app = configured_app();
+        let old = backends(&app.hub);
+        app.set_model("First", "first-new");
+        let saved = take_last_job(&mut app);
+        app.handle_done(saved);
+        assert_eq!(shown_model(&app, "First"), "first-new");
+        app.handle_done(jobs::Finished { job: 0, result: Ok(old) });
+        assert_eq!(shown_model(&app, "First"), "first-new", "a delayed refresh cannot undo a completed model save");
+    }
+
+    #[test]
+    fn a_delayed_model_result_cannot_replace_a_newer_snapshot() {
+        let mut app = configured_app();
+        app.set_model("First", "first-intermediate");
+        let delayed = take_last_job(&mut app);
+        app.hub.set_model("First", "first-newest").unwrap();
+        app.handle_done(jobs::Finished { job: 0, result: Ok(backends(&app.hub)) });
+        app.handle_done(delayed);
+        assert_eq!(shown_model(&app, "First"), "first-newest");
+    }
+
+    #[test]
+    fn a_model_options_save_outnumbers_a_refresh_read_before_it() {
+        let mut app = configured_app();
+        let old = backends(&app.hub);
+        app.set_model_options(options(craft_anything_ai::config::CliContext::Long));
+        let saved = take_last_job(&mut app);
+        app.handle_done(saved);
+        app.handle_done(jobs::Finished { job: 0, result: Ok(old) });
+        assert_eq!(app.backend_options["Copilot"].cli_context, Some(craft_anything_ai::config::CliContext::Long));
+    }
+
+    #[test]
+    fn a_delayed_options_result_cannot_replace_a_newer_snapshot() {
+        let mut app = configured_app();
+        app.set_model_options(options(craft_anything_ai::config::CliContext::Long));
+        let delayed = take_last_job(&mut app);
+        app.hub.set_model_options(&options(craft_anything_ai::config::CliContext::Standard)).unwrap();
+        app.handle_done(jobs::Finished { job: 0, result: Ok(backends(&app.hub)) });
+        app.handle_done(delayed);
+        assert_eq!(app.backend_options["Copilot"].cli_context, Some(craft_anything_ai::config::CliContext::Standard));
+    }
+
+    #[test]
+    fn model_saves_on_different_backends_survive_reversed_results() {
+        let mut app = configured_app();
+        app.set_model("First", "first-new");
+        let first = take_last_job(&mut app);
+        app.set_model("Second", "second-new");
+        let second = take_last_job(&mut app);
+        app.handle_done(second);
+        app.handle_done(first);
+        assert_eq!(shown_model(&app, "First"), "first-new");
+        assert_eq!(shown_model(&app, "Second"), "second-new");
+    }
+
+    #[test]
+    fn a_failed_model_save_keeps_the_current_settings_and_reports_the_error() {
+        let mut app = configured_app();
+        app.set_model("First", "");
+        let failed = take_last_job(&mut app);
+        app.handle_done(failed);
+        assert_eq!(shown_model(&app, "First"), "first-old");
+        assert!(app.state.toasts.iter().any(|(message, error)| *error && message.contains("Name a model")));
+    }
+
+    #[test]
+    fn an_older_options_result_does_not_settle_a_newer_save() {
+        use craft_anything_ai::config::CliContext::{Long, Standard};
+        let mut app = configured_app();
+        app.model_tuning.insert("Copilot".into(), tuning(Long));
+        app.set_model_options(options(Long));
+        let old = take_last_job(&mut app);
+        app.model_tuning.get_mut("Copilot").unwrap().context = Some(Standard);
+        app.set_model_options(options(Standard));
+        let new = take_last_job(&mut app);
+
+        app.handle_done(old);
+        assert!(app.model_tuning["Copilot"].saving, "the newer worker still owns the controls");
+        assert_eq!(app.model_tuning["Copilot"].context, Some(Standard));
+        app.handle_done(new);
+        assert!(!app.model_tuning["Copilot"].saving);
+        assert_eq!(app.model_tuning["Copilot"].context, Some(Standard));
+        assert_eq!(app.backend_options["Copilot"].cli_context, Some(Standard));
+    }
+
+    #[test]
+    fn a_superseded_options_save_settles_to_the_newest_shown_values() {
+        use craft_anything_ai::config::CliContext::{Long, Standard};
+        let mut app = configured_app();
+        app.model_tuning.insert("Copilot".into(), tuning(Long));
+        app.set_model_options(options(Long));
+        let delayed = take_last_job(&mut app);
+        app.hub.set_model_options(&options(Standard)).unwrap();
+        app.handle_done(jobs::Finished { job: 0, result: Ok(backends(&app.hub)) });
+
+        app.handle_done(delayed);
+        assert!(!app.model_tuning["Copilot"].saving);
+        assert_eq!(app.model_tuning["Copilot"].context, Some(Standard));
+    }
+
+    #[test]
+    fn a_delayed_model_result_keeps_controls_for_the_newer_backend_configuration() {
+        let mut app = configured_app();
+        app.set_model("First", "intermediate-model");
+        let delayed = take_last_job(&mut app);
+        // A later configuration read replaced this API backend with a CLI backend. Its model
+        // controls must survive the older API save's result; no installed CLI is needed here.
+        let mut config = app.backends.iter().find(|backend| backend.name == "First").unwrap().clone();
+        config.kind = craft_anything_ai::BackendKind::AgentCli;
+        config.model = "copilot".into();
+        app.hub
+            .add_backend_with(
+                craft_anything_ai::BackendEntry {
+                    config,
+                    options: craft_anything_ai::BackendOptions { cli_model: Some("newest-model".into()), ..Default::default() },
+                },
+                None,
+            )
+            .unwrap();
+        app.handle_done(jobs::Finished { job: 0, result: Ok(backends(&app.hub)) });
+        let mut draft = tuning(craft_anything_ai::config::CliContext::Long);
+        draft.backend = "First".into();
+        draft.cli_model = Some("newest-model".into());
+        draft.error = Some("Fresh discovery".into());
+        app.model_tuning.insert("First".into(), draft);
+
+        app.handle_done(delayed);
+        assert_eq!(app.backend_options["First"].cli_model.as_deref(), Some("newest-model"));
+        assert_eq!(app.model_tuning["First"].error.as_deref(), Some("Fresh discovery"));
+    }
+
+    #[test]
+    fn a_rejected_options_save_restores_the_controls_and_reports_the_error() {
+        let mut app = configured_app();
+        app.model_tuning.insert("Copilot".into(), tuning(craft_anything_ai::config::CliContext::Long));
+        let mut params = options(craft_anything_ai::config::CliContext::Long);
+        params.expected_cli_model = Some("a-model-that-is-no-longer-selected".into());
+        app.set_model_options(params);
+        let failed = take_last_job(&mut app);
+
+        app.handle_done(failed);
+        assert!(!app.model_tuning["Copilot"].saving);
+        assert_eq!(app.model_tuning["Copilot"].context, None);
+        assert_eq!(app.backend_options["Copilot"].cli_context, None);
+        assert!(app.state.toasts.iter().any(|(_, error)| *error));
+    }
+
+    #[test]
+    fn role_choices_are_serialized_and_the_latest_queued_choice_is_saved() {
+        use craft_anything_ai::Role;
+        let mut app = configured_app();
+        let engine = app.engine.clone();
+        let guard = engine.session();
+        app.set_role(Role::Extractor, Some("First".into()));
+        app.set_role(Role::Extractor, Some("Second".into()));
+        app.set_role(Role::Extractor, None);
+        let saves = app.jobs.list.iter().filter(|job| job.title == "Choose an AI's job").count();
+        drop(guard);
+        assert_eq!(saves, 1, "a queued choice must not start another save while one is in flight");
+        let started = Instant::now();
+        while app.jobs.busy() {
+            for result in app.jobs.poll() {
+                app.handle_done(result);
+            }
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        assert_eq!(app.hub.chosen(Role::Extractor), None, "the last queued choice was Automatic");
+        assert_eq!(app.extractor, None);
     }
 }

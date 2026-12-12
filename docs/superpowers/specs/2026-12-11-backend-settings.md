@@ -26,3 +26,5 @@ Validate controlled out-of-order result delivery, serialized role writes, deferr
 save failure with headless UI/engine stand-ins. Scope checks to changed behavior and directly
 affected planning/save seams. No full workspace suite, live providers/agents, user projects,
 desktop automation, release packaging or native Unix acceptance.
+
+Preservation detail: an edited Make draft cancels a deferred Start. Checked pictures update the captured role-waiting draft; refused pictures cancel it. Intermediate role results retain the latest queued dropdown choice while that choice saves. Read related model/options/role values from the same hub configuration view.
