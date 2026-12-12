@@ -63,9 +63,9 @@ pub fn rebuild(cli: &Cli, a: &RebuildArgs) -> u8 {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(e) => {
-            eprintln!("rebuild: {}", e.message);
+            let _ = writeln!(std::io::stderr(), "rebuild: {}", e.message);
             if let Some(r) = e.remediation {
-                eprintln!("  {r}");
+                let _ = writeln!(std::io::stderr(), "  {r}");
             }
             1
         }
@@ -87,7 +87,7 @@ fn ensure_agent(hub: &AiHub, requested: Option<&str>) -> Result<(), ToolError> {
     // An explicit name may be an installed agent that isn't added yet: add only that one. With no
     // name, add the first agent found.
     if let Some(d) = hub.detect().into_iter().find(|d| d.suggestion.kind == BackendKind::AgentCli && requested.is_none_or(|name| d.suggestion.name == name)) {
-        eprintln!("Using {} ({}).", d.suggestion.name, d.reason);
+        let _ = writeln!(std::io::stderr(), "Using {} ({}).", d.suggestion.name, d.reason);
         hub.add_backend(d.suggestion, None)?;
     }
     Ok(())
@@ -128,7 +128,8 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
             };
             let agent = std::env::var_os(craft_anything_engine::AGENT_ENV).is_some();
             if agent && a.generate_assets {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "craft-anything-cli: --generate-assets is ignored for an agent command; only the person can enable generated assets. The new project starts with them off."
                 );
             }
@@ -140,7 +141,7 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
             (ws, None)
         }
     };
-    println!("Project: {}", ws.root.display());
+    crate::out(&format!("Project: {}", ws.root.display()));
     // The saved builder may be off or gone; say who builds once the run has started, so a failed
     // start doesn't claim an AI that never ran.
     let replacement = rebuild::builder_replacement(&hub.config(), &ws, a.backend.as_deref());
@@ -160,73 +161,27 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
     };
     let mut run = RebuildRun::start(&hub, ws, opts)?;
     if let Some(replacement) = replacement {
-        eprintln!("{}", rebuild::replaced_builder_notice(&replacement.saved, &replacement.used));
+        let _ = writeln!(std::io::stderr(), "{}", rebuild::replaced_builder_notice(&replacement.saved, &replacement.used));
     }
     let mut ok = false;
     let mut line_open = false;
+    let mut print_failed = false;
     loop {
         if INTERRUPTED.load(Ordering::SeqCst) {
             run.stop();
         }
         for e in run.poll() {
+            report_event(&e, &mut std::io::stdout().lock(), &mut std::io::stderr().lock(), &mut line_open, &mut print_failed);
             match e {
-                RunEvent::Step { step, text } => {
-                    end_line(&mut line_open);
-                    println!("[{}] {text}", step.label());
-                }
-                RunEvent::Agent(AgentEvent::TextDelta { text }) => {
-                    print!("{text}");
-                    line_open = !text.ends_with('\n');
-                }
-                RunEvent::Agent(AgentEvent::ToolStarted { tool, input, .. }) => {
-                    end_line(&mut line_open);
-                    println!("  · {}", rebuild::activity::describe(&tool, &input, &[]).words());
-                }
-                RunEvent::Agent(AgentEvent::Error { message, remediation, log }) => {
-                    end_line(&mut line_open);
-                    println!("  ! {message}");
-                    if let Some(r) = remediation {
-                        println!("{r}");
-                    }
-                    if let Some(l) = log {
-                        println!("  log: {}", l.display());
-                    }
-                }
-                RunEvent::Agent(_) => {}
-                RunEvent::Note { shown, .. } => {
-                    end_line(&mut line_open);
-                    println!("  + {shown}");
-                }
                 RunEvent::Ask(r) => {
-                    end_line(&mut line_open);
                     if let Some(answer) = answer_request(crate::caller(), &r, a.unattended, prompt_answer) {
                         run.answer(&r.id, &answer)?;
                     } else {
-                        println!("Approval {} waits for the person in the app or another CLI. This agent command cannot answer it.", r.id);
+                        crate::out(&format!("Approval {} waits for the person in the app or another CLI. This agent command cannot answer it.", r.id));
                     }
                 }
-                RunEvent::Checked(c) => {
-                    end_line(&mut line_open);
-                    match c.similarity {
-                        Some(s) => println!("[Check {}] {s:.0}% alike — {}", c.round, c.note),
-                        None => println!("[Check {}] {}", c.round, c.note),
-                    }
-                }
-                RunEvent::Preview(url) => println!("Preview: {url}"),
-                RunEvent::Finished { ok: o, message, paused } => {
-                    end_line(&mut line_open);
-                    println!(
-                        "{}",
-                        if o {
-                            format!("Done. {message}")
-                        } else if paused {
-                            message
-                        } else {
-                            format!("Stopped: {message}")
-                        }
-                    );
-                    ok = o;
-                }
+                RunEvent::Finished { ok: finished, .. } => ok = finished,
+                _ => {}
             }
         }
         if !run.is_running() && run.poll().is_empty() {
@@ -238,11 +193,86 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
     Ok(ok)
 }
 
-fn end_line(open: &mut bool) {
+fn report_event(e: &RunEvent, out: &mut impl std::io::Write, err: &mut impl std::io::Write, line_open: &mut bool, failed: &mut bool) {
+    if let Err(error) = show_event(e, out, err, line_open)
+        && !std::mem::replace(failed, true)
+    {
+        let _ = writeln!(err, "craft-anything-cli: couldn't print the run's progress: {error}");
+    }
+}
+
+fn show_event(e: &RunEvent, out: &mut impl std::io::Write, err: &mut impl std::io::Write, line_open: &mut bool) -> std::io::Result<()> {
+    if let RunEvent::Agent(agent) = e {
+        return show_agent(agent, out, err, line_open);
+    }
+    end_line_in(out, line_open)?;
+    match e {
+        RunEvent::Step { step, text } => writeln!(out, "[{}] {text}", step.label())?,
+        RunEvent::Note { shown, .. } => writeln!(out, "  + {shown}")?,
+        RunEvent::Checked(c) => match c.similarity {
+            Some(s) => writeln!(out, "[Check {}] {s:.0}% alike — {}", c.round, c.note)?,
+            None => writeln!(out, "[Check {}] {}", c.round, c.note)?,
+        },
+        RunEvent::Preview(url) => writeln!(out, "Preview: {url}")?,
+        RunEvent::Finished { ok, message, paused } => {
+            if *ok {
+                writeln!(out, "Done. {message}")?;
+            } else if *paused {
+                writeln!(out, "{message}")?;
+            } else {
+                writeln!(out, "Stopped: {message}")?;
+            }
+        }
+        RunEvent::Ask(_) | RunEvent::Agent(_) => {}
+    }
+    out.flush()
+}
+
+fn show_agent(e: &AgentEvent, out: &mut impl std::io::Write, err: &mut impl std::io::Write, line_open: &mut bool) -> std::io::Result<()> {
+    match e {
+        AgentEvent::TextDelta { text } => {
+            write!(out, "{text}")?;
+            *line_open = !text.ends_with('\n');
+        }
+        AgentEvent::ToolStarted { tool, input, .. } => {
+            end_line_in(out, line_open)?;
+            writeln!(out, "  · {}", rebuild::activity::describe(tool, input, &[]).words())?;
+        }
+        AgentEvent::Error { message, remediation, log } => {
+            end_line_in(out, line_open)?;
+            writeln!(out, "  ! {message}")?;
+            if let Some(r) = remediation {
+                writeln!(out, "{r}")?;
+            }
+            if let Some(l) = log {
+                writeln!(out, "  log: {}", l.display())?;
+            }
+        }
+        _ => match rebuild::activity::agent_line(e).map(|(kind, words)| (kind, rebuild::activity::logged(&words))) {
+            Some((_, line)) if line.is_empty() => {}
+            // A program's own stderr goes on stderr, on a line of its own where both reach one
+            // terminal.
+            Some((rebuild::activity::LineKind::Output, line)) => {
+                end_line_in(out, line_open)?;
+                out.flush()?;
+                writeln!(err, "{line}")?;
+            }
+            Some((_, line)) => {
+                end_line_in(out, line_open)?;
+                writeln!(out, "  - {line}")?;
+            }
+            None => {}
+        },
+    }
+    out.flush()
+}
+
+fn end_line_in(out: &mut impl std::io::Write, open: &mut bool) -> std::io::Result<()> {
     if *open {
-        println!();
+        writeln!(out)?;
         *open = false;
     }
+    Ok(())
 }
 
 fn answer_request(caller: craft_anything_engine::Caller, request: &Request, unattended: bool, prompt: impl FnOnce(&Request) -> Answer) -> Option<Answer> {
@@ -255,7 +285,7 @@ fn answer_request(caller: craft_anything_engine::Caller, request: &Request, unat
 fn auto_answer(r: &Request) -> Answer {
     match r.kind {
         RequestKind::Question => {
-            println!("? {} → {} (unattended)", r.title, r.choices.first().map(String::as_str).unwrap_or("no preference"));
+            crate::out(&format!("? {} → {} (unattended)", r.title, r.choices.first().map(String::as_str).unwrap_or("no preference")));
             Answer {
                 choice: r.choices.first().cloned(),
                 text: r.choices.is_empty().then(|| "No preference; use your best judgement.".to_string()),
@@ -263,7 +293,7 @@ fn auto_answer(r: &Request) -> Answer {
             }
         }
         RequestKind::Approval => {
-            println!("? {} → refused (unattended)", r.title);
+            crate::out(&format!("? {} → refused (unattended)", r.title));
             Answer { allow: Some(false), text: Some("Unattended run: actions outside the project aren't allowed.".into()), ..Default::default() }
         }
     }
@@ -276,16 +306,16 @@ fn read_line() -> String {
 }
 
 fn prompt_answer(r: &Request) -> Answer {
-    println!("\n? {}", r.title);
+    crate::out(&format!("\n? {}", r.title));
     if !r.detail.is_empty() {
-        println!("  {}", r.detail.lines().take(12).collect::<Vec<_>>().join("\n  "));
+        crate::out(&format!("  {}", r.detail.lines().take(12).collect::<Vec<_>>().join("\n  ")));
     }
     match r.kind {
         RequestKind::Question => {
             for (i, c) in r.choices.iter().enumerate() {
-                println!("  {}) {c}", i + 1);
+                crate::out(&format!("  {}) {c}", i + 1));
             }
-            print!("Your answer (number or text): ");
+            let _ = write!(std::io::stdout(), "Your answer (number or text): ");
             let _ = std::io::stdout().flush();
             let line = read_line();
             match line.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| r.choices.get(i)) {
@@ -294,7 +324,7 @@ fn prompt_answer(r: &Request) -> Answer {
             }
         }
         RequestKind::Approval => {
-            print!("Allow? [y]es / [a]lways for this project / [n]o: ");
+            let _ = write!(std::io::stdout(), "Allow? [y]es / [a]lways for this project / [n]o: ");
             let _ = std::io::stdout().flush();
             let line = read_line().to_lowercase();
             Answer { allow: Some(line.starts_with('y') || line.starts_with('a')), always: line.starts_with('a'), ..Default::default() }
@@ -306,6 +336,101 @@ fn prompt_answer(r: &Request) -> Answer {
 mod tests {
     use super::*;
     use craft_anything_engine::Caller;
+
+    fn shown(events: &[AgentEvent]) -> (String, String) {
+        let (mut out, mut err, mut open) = (Vec::new(), Vec::new(), false);
+        for event in events {
+            show_agent(event, &mut out, &mut err, &mut open).unwrap();
+        }
+        (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn review_closed_progress_streams_survive_later_workflow_events_and_warn_once() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let events = [
+            RunEvent::Agent(AgentEvent::Status { text: "Starting".into() }),
+            RunEvent::Step { step: craft_anything_engine::workspace::Step::Build, text: "Building".into() },
+            RunEvent::Finished { ok: false, message: "Incomplete".into(), paused: false },
+        ];
+        let (mut err, mut open, mut failed) = (Vec::new(), false, false);
+        for event in &events {
+            report_event(event, &mut Closed, &mut err, &mut open, &mut failed);
+        }
+        assert!(failed);
+        let notice = String::from_utf8(err).unwrap();
+        assert_eq!(notice.lines().count(), 1, "the warning is visible once without depending on a logger");
+        assert!(notice.contains("couldn't print"));
+        for event in &events {
+            report_event(event, &mut Closed, &mut Closed, &mut open, &mut false);
+        }
+    }
+
+    #[test]
+    fn progress_status_and_turn_end_are_printed_as_log_lines() {
+        let events = [
+            AgentEvent::TextDelta { text: "Looking at it".into() },
+            AgentEvent::Status { text: "Checking\nnext step".into() },
+            AgentEvent::TurnDone { backend: "B".into(), input_tokens: 5, output_tokens: 7, cost_usd: Some(3.0), cost_is_estimate: true },
+        ];
+        assert_eq!(shown(&events), ("Looking at it\n  - Checking next step\n  - The builder's turn ended (5 tokens in, 7 out)\n".into(), String::new()));
+    }
+
+    #[test]
+    fn progress_program_stderr_closes_stdout_and_remains_separate() {
+        let events = [AgentEvent::TextDelta { text: "Half".into() }, AgentEvent::Output { text: "warning: slow disk".into() }];
+        assert_eq!(shown(&events), ("Half\n".into(), "warning: slow disk\n".into()));
+    }
+
+    #[test]
+    fn progress_builder_text_and_quiet_events_keep_their_behavior() {
+        assert_eq!(
+            shown(&[AgentEvent::TextDelta { text: "Built ".into() }, AgentEvent::TextDelta { text: "it.\nDone".into() }]),
+            ("Built it.\nDone".into(), String::new())
+        );
+        assert_eq!(
+            shown(&[
+                AgentEvent::ToolFinished { call_id: "1".into(), tool: "Read".into(), ok: false, summary: "no file".into(), evidence_id: None },
+                AgentEvent::ConsentNeeded { call_id: "2".into(), tool: "Bash".into(), title: "Run it".into(), explanation: String::new() },
+                AgentEvent::Status { text: "  ".into() },
+            ]),
+            (String::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn progress_status_is_scrubbed_and_bounded_before_terminal_output() {
+        let secret = "sk-test-abcdefghijklmnopqrstuvwxyz";
+        let (out, err) = shown(&[AgentEvent::Status { text: format!("key {secret} {}", "界".repeat(700)) }]);
+        assert!(!out.contains(secret));
+        assert!(out.starts_with("  - key "));
+        assert!(out.ends_with("…\n"));
+        assert!(out.chars().count() <= 606);
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn progress_output_errors_are_returned_without_panicking() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let result = show_agent(&AgentEvent::Status { text: "Checking".into() }, &mut Closed, &mut Vec::new(), &mut false);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
 
     #[test]
     fn review_agent_rebuilds_leave_approvals_for_the_person() {

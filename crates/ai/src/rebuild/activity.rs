@@ -15,7 +15,7 @@ use std::ops::Range;
 /// Lines kept in memory for the screen; the log has them all.
 const KEPT_LINES: usize = 1000;
 /// The longest line kept, in characters.
-const LONGEST_LINE: usize = 600;
+pub(crate) const LONGEST_LINE: usize = 600;
 /// The longest thing an action names, in characters.
 const LONGEST_OBJECT: usize = 200;
 /// A log this long is set aside as `build-activity.old.log` and a new one started.
@@ -195,8 +195,7 @@ impl Activity {
             }
         }
         self.lines_for(e, &mut state, &mut new);
-        let lines: Vec<ActivityLine> =
-            new.into_iter().map(|(kind, text)| ActivityLine { at, kind, text: cut(&journal::scrubbed_line(&one_line(&text)), LONGEST_LINE) }).collect();
+        let lines: Vec<ActivityLine> = new.into_iter().map(|(kind, text)| ActivityLine { at, kind, text: logged(&text) }).collect();
         for l in &lines {
             if state.lines.len() >= KEPT_LINES {
                 state.lines.pop_front();
@@ -211,8 +210,7 @@ impl Activity {
             RunEvent::Step { text, .. } => new.push((LineKind::Stage, text.clone())),
             RunEvent::Agent(a) => match a {
                 AgentEvent::TextDelta { .. } => {}
-                AgentEvent::Status { text } => new.push((LineKind::Note, text.clone())),
-                AgentEvent::Output { text } => new.push((LineKind::Output, text.clone())),
+                AgentEvent::Status { .. } | AgentEvent::Output { .. } => new.extend(agent_line(a)),
                 AgentEvent::ToolStarted { tool, .. } if is_checklist(tool) => new.push((LineKind::Note, "Updated its checklist".into())),
                 AgentEvent::ToolStarted { call_id, tool, input } => {
                     let action = describe(tool, input, &self.roots);
@@ -237,9 +235,9 @@ impl Activity {
                 }
                 AgentEvent::ConsentNeeded { title, .. } => new.push((LineKind::Note, format!("Asking permission: {title}"))),
                 // A cost isn't said here: a resumed agent's figure can't be tied to one turn.
-                AgentEvent::TurnDone { input_tokens, output_tokens, .. } => {
+                AgentEvent::TurnDone { .. } => {
                     state.going.clear();
-                    new.push((LineKind::Note, format!("The builder's turn ended ({input_tokens} tokens in, {output_tokens} out)")));
+                    new.extend(agent_line(a));
                 }
                 AgentEvent::Error { message, remediation, log } => {
                     new.push((LineKind::Problem, message.clone()));
@@ -289,6 +287,25 @@ impl Activity {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.lines.iter().skip(range.start).take(range.len()).cloned().collect()
     }
+}
+
+/// Shared status, program-output and turn-end wording for the log and CLI.
+pub fn agent_line(e: &AgentEvent) -> Option<(LineKind, String)> {
+    match e {
+        AgentEvent::Status { text } => Some((LineKind::Note, text.clone())),
+        AgentEvent::Output { text } => Some((LineKind::Output, text.clone())),
+        // A cost isn't said here: a resumed agent's figure can't be tied to one turn.
+        AgentEvent::TurnDone { input_tokens, output_tokens, .. } => {
+            let usage = format!("{input_tokens} tokens in, {output_tokens} out");
+            Some((LineKind::Note, format!("The builder's turn ended ({usage})")))
+        }
+        _ => None,
+    }
+}
+
+/// Normalize, scrub and bound a line before it reaches the log or terminal.
+pub fn logged(text: &str) -> String {
+    cut(&journal::scrubbed_line(&one_line(text)), LONGEST_LINE)
 }
 
 fn is_checklist(tool: &str) -> bool {

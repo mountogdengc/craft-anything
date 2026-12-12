@@ -6,6 +6,42 @@ workspace clippy, layers, fmt and the secret scan of all history were clean. Chi
 
 ## What works, and how it was checked
 
+### Approval waiting status and CLI progress (R5.8)
+
+An unanswered question or approval card takes precedence over the current/last action label.
+Before the action arrives, the card title explains what waits; after an answer, normal activity
+returns. Both card titles and action labels remain bounded at Unicode character boundaries.
+Answers given from another CLI reach the open view through the throttled background reader:
+patch confirmed answers by ID, reject stale jobs/other projects, preserve streamed text and
+never clear an answer because it was absent from a read. Pending cards keep the reader active.
+
+CLI rebuilds print statuses and turn endings in the activity log's scrubbed, bounded wording.
+The agent's own stderr remains on stderr after ending any open stdout line; builder text
+streams unchanged. Tool results and internally answered consent stay log-only. Agent-event
+output failures are returned and warned about once without aborting the build's event loop.
+ACP thought fragments are combined into status lines; unfinished text flushes at a different
+valid event, stderr diagnostic, cancel, turn end or unexpected process exit. The parser walks
+incoming text once and bounds each thought status to 2000 bytes and the log's 600-character
+display limit, including a single oversized chunk. Existing event and usage fields remain.
+
+Windows validation passed 331 distinct scoped tests with none ignored: CLI units and
+integrations, agent adapters/ACP, activity logging, planning/readiness/no-write regressions,
+the affected status smoke and Unicode unit test, UI planning/headless parity, engine locked
+workspace/feed saves and planning integrations, and planning storage. The new waiting-label,
+CLI status/stderr and ACP fragment regressions failed before the fixes. CLI/desktop debug
+builds, strict AI/CLI/UI all-target Clippy, formatting, layers, locks, translation coverage
+and source secrets passed. Four important independent-review findings were reproduced and
+fixed with regressions: cross-client answers, workflow output after a closed stream, oversized
+thought chunks and stderr ordering. One minor remains recorded: an empty streamed delta can
+add a blank CLI line before a status. Process-exit flushing was reviewed in source; its live
+agent process path was not exercised.
+
+Native planning, manifest/feed lock implementations, answer-only updates, agent approval and
+inherited-mode guards remain intact. Manifest 6, feed 5 and planning 1 are unchanged; no new
+tools, schemas, dependencies or unsafe code. No full workspace suite, live providers/agents,
+user projects, host desktop acceptance, release packaging or native Unix run was used.
+L0–L2 and tool/schema definitions are unchanged, so WebAssembly and generators were not rerun.
+
 ### Agent permissions and asset destinations (R5.8)
 
 Agent/MCP callers may answer questions and tighten choices, but cannot answer approval cards,

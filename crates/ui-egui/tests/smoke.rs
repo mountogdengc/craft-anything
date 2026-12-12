@@ -2307,9 +2307,38 @@ fn a_running_build_says_what_it_is_on_and_opens_up_into_its_activity() {
     h.run_steps(2);
     // Between actions it says what it did last.
     assert!(h.query_all_by_label_contains("Last: Reading src/main.rs").count() >= 1);
+    let card = craft_anything_engine::inbox::Request {
+        id: "waiting-1".into(),
+        kind: craft_anything_engine::inbox::RequestKind::Approval,
+        title: "Run `cargo test --quiet`".into(),
+        detail: String::new(),
+        choices: Vec::new(),
+        allow_text: false,
+        action: Some("Bash".into()),
+        created_ms: 0,
+    };
+    let ask = craft_anything_ui_egui::state::FeedItem::Ask { request: card, answer: None };
+    h.state_mut().state.feed.push(ask.clone());
+    h.run_steps(2);
+    assert!(h.query_all_by_label_contains("Waiting for your answer: Run `cargo test --quiet`").count() >= 1);
+    h.state_mut().state.feed.pop();
     assert!(runs.send(&ws.root, tool("b", "Bash", serde_json::json!({"command": "cargo test --quiet"}))));
     h.run_steps(2);
     assert!(h.query_all_by_label_contains("Now: Running cargo test --quiet").count() >= 1);
+    h.state_mut().state.feed.push(ask);
+    h.run_steps(2);
+    assert!(h.query_all_by_label_contains("Waiting for your answer: Running cargo test --quiet").count() >= 1);
+    assert_eq!(h.query_all_by_label_contains("Now: Running cargo test --quiet").count(), 0);
+    if let Some(craft_anything_ui_egui::state::FeedItem::Ask { answer, .. }) = h.state_mut().state.feed.last_mut() {
+        *answer = Some("Allowed".into());
+    } else {
+        panic!("waiting card disappeared");
+    }
+    h.run_steps(2);
+    assert_eq!(h.query_all_by_label_contains("Waiting for your answer:").count(), 0);
+    assert!(h.query_all_by_label_contains("Now: Running cargo test --quiet").count() >= 1);
+    h.state_mut().state.feed.pop();
+    h.run_steps(2);
     // Folded until it's wanted, then the lines and the log.
     assert!(h.query_by_label("Open log").is_none());
     h.get_by_label("More detail").click();

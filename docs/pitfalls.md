@@ -4,6 +4,17 @@ Mistakes made while building this project, what they cost, and the rule that pre
 Read this before your first change; add to it when you make a new mistake worth not repeating.
 Keep entries short: what happened, then the rule.
 
+## Live progress and background answers
+
+**The status label trusted a stale local approval card.** An answer from another CLI was safe
+on disk but did not reach the open view. Merge confirmed answers by ID on the existing
+background reader, keep it polling while cards wait, and never replace live streamed text.
+
+**Progress handling stopped at agent events.** A closed stream could still fail on the next
+workflow message, and stderr could overtake a buffered ACP thought. Use fallible output for
+the whole workflow and serialize diagnostics with the thought buffer. Process large text
+chunks in one pass and bound emitted statuses before the display truncates them.
+
 ## Permission and asset regression fixtures
 
 **A request payload ID and a displayed asset path were treated as identities.** A malformed
@@ -17,6 +28,11 @@ project-creation tests, stop at missing credentials before worker startup. Use i
 providers for generation behavior rather than depending on retry timing.
 
 ## Git and pull requests
+
+**A Windows text-mode pipe changed a patch's line endings.** A valid same-project patch
+could not match its context after Python converted the piped newlines. Pass patch bytes to
+git, and check the patch before applying it; do not widen hunks to hide a transport mismatch.
+
 
 **A copied capture lost its mode when the new manifest field was added.** The images and study
 notes were duplicated, but the manifest reset their mode to unknown. Metadata that determines
