@@ -164,6 +164,7 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
     }
     let mut ok = false;
     let mut line_open = false;
+    let mut print_failed = false;
     loop {
         if INTERRUPTED.load(Ordering::SeqCst) {
             run.stop();
@@ -174,25 +175,13 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                     end_line(&mut line_open);
                     println!("[{}] {text}", step.label());
                 }
-                RunEvent::Agent(AgentEvent::TextDelta { text }) => {
-                    print!("{text}");
-                    line_open = !text.ends_with('\n');
-                }
-                RunEvent::Agent(AgentEvent::ToolStarted { tool, input, .. }) => {
-                    end_line(&mut line_open);
-                    println!("  · {}", rebuild::activity::describe(&tool, &input, &[]).words());
-                }
-                RunEvent::Agent(AgentEvent::Error { message, remediation, log }) => {
-                    end_line(&mut line_open);
-                    println!("  ! {message}");
-                    if let Some(r) = remediation {
-                        println!("{r}");
-                    }
-                    if let Some(l) = log {
-                        println!("  log: {}", l.display());
+                RunEvent::Agent(e) => {
+                    if let Err(error) = show_agent(&e, &mut std::io::stdout().lock(), &mut std::io::stderr().lock(), &mut line_open)
+                        && !std::mem::replace(&mut print_failed, true)
+                    {
+                        log::warn!("couldn't print the run's progress: {error}");
                     }
                 }
-                RunEvent::Agent(_) => {}
                 RunEvent::Note { shown, .. } => {
                     end_line(&mut line_open);
                     println!("  + {shown}");
@@ -236,6 +225,53 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
     }
     let _ = std::io::stdout().flush();
     Ok(ok)
+}
+
+fn show_agent(e: &AgentEvent, out: &mut impl std::io::Write, err: &mut impl std::io::Write, line_open: &mut bool) -> std::io::Result<()> {
+    match e {
+        AgentEvent::TextDelta { text } => {
+            write!(out, "{text}")?;
+            *line_open = !text.ends_with('\n');
+        }
+        AgentEvent::ToolStarted { tool, input, .. } => {
+            end_line_in(out, line_open)?;
+            writeln!(out, "  · {}", rebuild::activity::describe(tool, input, &[]).words())?;
+        }
+        AgentEvent::Error { message, remediation, log } => {
+            end_line_in(out, line_open)?;
+            writeln!(out, "  ! {message}")?;
+            if let Some(r) = remediation {
+                writeln!(out, "{r}")?;
+            }
+            if let Some(l) = log {
+                writeln!(out, "  log: {}", l.display())?;
+            }
+        }
+        _ => match rebuild::activity::agent_line(e).map(|(kind, words)| (kind, rebuild::activity::logged(&words))) {
+            Some((_, line)) if line.is_empty() => {}
+            // A program's own stderr goes on stderr, on a line of its own where both reach one
+            // terminal.
+            Some((rebuild::activity::LineKind::Output, line)) => {
+                end_line_in(out, line_open)?;
+                out.flush()?;
+                writeln!(err, "{line}")?;
+            }
+            Some((_, line)) => {
+                end_line_in(out, line_open)?;
+                writeln!(out, "  - {line}")?;
+            }
+            None => {}
+        },
+    }
+    out.flush()
+}
+
+fn end_line_in(out: &mut impl std::io::Write, open: &mut bool) -> std::io::Result<()> {
+    if *open {
+        writeln!(out)?;
+        *open = false;
+    }
+    Ok(())
 }
 
 fn end_line(open: &mut bool) {
@@ -306,6 +342,72 @@ fn prompt_answer(r: &Request) -> Answer {
 mod tests {
     use super::*;
     use craft_anything_engine::Caller;
+
+    fn shown(events: &[AgentEvent]) -> (String, String) {
+        let (mut out, mut err, mut open) = (Vec::new(), Vec::new(), false);
+        for event in events {
+            show_agent(event, &mut out, &mut err, &mut open).unwrap();
+        }
+        (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn progress_status_and_turn_end_are_printed_as_log_lines() {
+        let events = [
+            AgentEvent::TextDelta { text: "Looking at it".into() },
+            AgentEvent::Status { text: "Checking\nnext step".into() },
+            AgentEvent::TurnDone { backend: "B".into(), input_tokens: 5, output_tokens: 7, cost_usd: Some(3.0), cost_is_estimate: true },
+        ];
+        assert_eq!(shown(&events), ("Looking at it\n  - Checking next step\n  - The builder's turn ended (5 tokens in, 7 out)\n".into(), String::new()));
+    }
+
+    #[test]
+    fn progress_program_stderr_closes_stdout_and_remains_separate() {
+        let events = [AgentEvent::TextDelta { text: "Half".into() }, AgentEvent::Output { text: "warning: slow disk".into() }];
+        assert_eq!(shown(&events), ("Half\n".into(), "warning: slow disk\n".into()));
+    }
+
+    #[test]
+    fn progress_builder_text_and_quiet_events_keep_their_behavior() {
+        assert_eq!(
+            shown(&[AgentEvent::TextDelta { text: "Built ".into() }, AgentEvent::TextDelta { text: "it.\nDone".into() }]),
+            ("Built it.\nDone".into(), String::new())
+        );
+        assert_eq!(
+            shown(&[
+                AgentEvent::ToolFinished { call_id: "1".into(), tool: "Read".into(), ok: false, summary: "no file".into(), evidence_id: None },
+                AgentEvent::ConsentNeeded { call_id: "2".into(), tool: "Bash".into(), title: "Run it".into(), explanation: String::new() },
+                AgentEvent::Status { text: "  ".into() },
+            ]),
+            (String::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn progress_status_is_scrubbed_and_bounded_before_terminal_output() {
+        let secret = "sk-test-abcdefghijklmnopqrstuvwxyz";
+        let (out, err) = shown(&[AgentEvent::Status { text: format!("key {secret} {}", "界".repeat(700)) }]);
+        assert!(!out.contains(secret));
+        assert!(out.starts_with("  - key "));
+        assert!(out.ends_with("…\n"));
+        assert!(out.chars().count() <= 606);
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn progress_output_errors_are_returned_without_panicking() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let result = show_agent(&AgentEvent::Status { text: "Checking".into() }, &mut Closed, &mut Vec::new(), &mut false);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
 
     #[test]
     fn review_agent_rebuilds_leave_approvals_for_the_person() {
