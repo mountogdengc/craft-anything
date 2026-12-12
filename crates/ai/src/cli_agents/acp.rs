@@ -390,17 +390,24 @@ impl AcpCore {
     /// Take in a piece of the agent's thought: one status for each line it completes (a status per
     /// piece would be a line per word in the activity log and the CLI).
     fn think(&mut self, text: &str) -> Vec<Out> {
-        self.thought.push_str(text);
         let mut out = Vec::new();
-        while let Some(end) = self.thought.find('\n') {
-            let rest = self.thought.split_off(end + 1);
-            let line = std::mem::replace(&mut self.thought, rest);
-            if !line.trim().is_empty() {
-                out.push(Out::Event(AgentEvent::Status { text: line.trim().to_string() }));
+        let mut characters = self.thought.chars().count();
+        for character in text.chars() {
+            if self.thought.len() + character.len_utf8() > LONGEST_THOUGHT || characters >= crate::rebuild::activity::LONGEST_LINE {
+                out.extend(self.end_thought());
+                characters = 0;
             }
-        }
-        if self.thought.len() >= LONGEST_THOUGHT {
-            out.extend(self.end_thought());
+            if character == '\n' {
+                out.extend(self.end_thought());
+                characters = 0;
+            } else {
+                self.thought.push(character);
+                characters += 1;
+            }
+            if self.thought.len() >= LONGEST_THOUGHT || characters >= crate::rebuild::activity::LONGEST_LINE {
+                out.extend(self.end_thought());
+                characters = 0;
+            }
         }
         out
     }
@@ -665,6 +672,21 @@ struct Shared {
 type SharedRef = Arc<Mutex<Option<Shared>>>;
 
 impl Shared {
+    fn output(&mut self, line: &str, tx: &Sender<AgentEvent>) {
+        if !line.trim().is_empty() {
+            for output in self.core.end_thought() {
+                if let Out::Event(event) = output {
+                    let _ = tx.send(event);
+                }
+            }
+            let _ = tx.send(AgentEvent::Output { text: line.to_string() });
+        }
+        if self.stderr.len() >= 20 {
+            self.stderr.pop_front();
+        }
+        self.stderr.push_back(line.to_string());
+    }
+
     /// Carry out what the core asked for. A decision runs on its own thread (it may wait for the
     /// person) so the agent's output keeps being read.
     fn apply(&mut self, outs: Vec<Out>, shared: &SharedRef, tx: &Sender<AgentEvent>, busy: &Arc<AtomicBool>) {
@@ -927,15 +949,9 @@ impl AcpConversation {
                 }
             })
             .on_stderr_line(move |l| {
-                if !l.trim().is_empty() {
-                    let _ = tx_err.send(AgentEvent::Output { text: l.to_string() });
-                }
                 let mut g = shared_err.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(s) = g.as_mut() {
-                    if s.stderr.len() >= 20 {
-                        s.stderr.pop_front();
-                    }
-                    s.stderr.push_back(l.to_string());
+                    s.output(l, &tx_err);
                 }
             })
             .label(name.clone())
@@ -1089,6 +1105,47 @@ mod tests {
     fn progress_think(c: &mut AcpCore, text: &str) -> Vec<AgentEvent> {
         events(update(c, json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":text}})))
     }
+    #[test]
+    fn review_one_oversized_thought_chunk_is_bounded_without_losing_visible_text() {
+        let mut c = progress_ready_core();
+        let original = "界".repeat(12000);
+        let mut chunks = progress_think(&mut c, &original);
+        chunks.extend(events(c.cancel()));
+        let parts: Vec<_> = chunks.into_iter().filter_map(|e| if let AgentEvent::Status { text } = e { Some(text) } else { None }).collect();
+        assert!(parts.iter().all(|p| p.len() <= 2000 && p.chars().count() <= 600), "each emitted status must fit the log's visible bound");
+        assert_eq!(parts.concat(), original);
+    }
+
+    #[test]
+    fn review_a_multiline_thought_chunk_keeps_every_line_in_order() {
+        let mut c = progress_ready_core();
+        let original = (0..12000).map(|i| format!("line {i}\n")).collect::<String>();
+        let chunks = progress_think(&mut c, &original);
+        let parts: Vec<_> = chunks.into_iter().filter_map(|e| if let AgentEvent::Status { text } = e { Some(text) } else { None }).collect();
+        assert_eq!(parts.len(), 12000);
+        assert_eq!(parts.first().unwrap(), "line 0");
+        assert_eq!(parts.last().unwrap(), "line 11999");
+    }
+
+    #[test]
+    fn review_program_stderr_separates_thought_fragments_in_event_order() {
+        let mut core = progress_ready_core();
+        assert!(progress_think(&mut core, "Before diagnostic").is_empty());
+        let mut shared = Shared { core, stdin: None, stderr: VecDeque::new(), approver: None };
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared.output("warning: fixture", &tx);
+        let mut got: Vec<_> = rx.try_iter().collect();
+        got.extend(progress_think(&mut shared.core, "After diagnostic\n"));
+        assert_eq!(
+            got,
+            [
+                AgentEvent::Status { text: "Before diagnostic".into() },
+                AgentEvent::Output { text: "warning: fixture".into() },
+                AgentEvent::Status { text: "After diagnostic".into() }
+            ]
+        );
+    }
+
     #[test]
     fn progress_thought_fragments_form_lines_before_other_events() {
         let mut c = progress_ready_core();

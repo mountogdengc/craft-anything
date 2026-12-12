@@ -21,3 +21,5 @@ feed 5, planning 1). No dependencies, unsafe code, new tools, backend discovery 
 Validate affected UI labels, CLI output, ACP state transitions, shared activity and directly
 affected planning/persistence seams. Use headless tests and stand-ins; no full workspace suite,
 live paid providers, live agent services, user projects or desktop automation.
+
+Review requirements: reconcile confirmed cross-client answers by ID on the existing background reader, without replacing live text or changing writers. Keep polling pending cards, reject stale jobs/projects, and never clear an answer by absence. Use fallible workflow/prompt output with one best-effort warning. Process thought chunks in one pass, respecting both the 2000-byte and existing 600-character display bounds; flush before program stderr. The empty-delta blank-line minor is deferred in the roadmap.

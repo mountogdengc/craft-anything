@@ -30,9 +30,9 @@ Validation is scoped; no full workspace suite or live service/desktop acceptance
 
 Files: crates/ui-egui/src/project.rs, i18n/awaiting.txt, tests/smoke.rs.
 Interface: retain now_words(app: &CraftApp, now: &ActivityNow) -> Option<String>.
-- [ ] Run existing activity smoke baseline. Extend it for card-before-action, held action,
+- [x] Run existing activity smoke baseline. Extend it for card-before-action, held action,
   answered card and Unicode bound; observe failures with old now_words.
-- [ ] Give unanswered cards precedence; share truncation for action/card labels and add
+- [x] Give unanswered cards precedence; share truncation for action/card labels and add
   the translation key. Run the focused smoke and relevant label tests, then commit.
 
 ## Task 2: CLI/activity/ACP progress
@@ -42,24 +42,24 @@ apps/craft-anything-cli/src/rebuild_cmd.rs.
 Interfaces: activity::agent_line(&AgentEvent) -> Option<(LineKind,String)> and
 activity::logged(&str) -> String; show_agent(event, out, err, line_open) -> io::Result<()>;
 ACP think(&mut self, &str) -> Vec<Out>, end_thought(&mut self) -> Vec<Out>.
-- [ ] Add CLI output and ACP fragment regressions; expose existing CLI selected-event
+- [x] Add CLI output and ACP fragment regressions; expose existing CLI selected-event
   behavior as an injectable formatter for a behavioral baseline. Observe dropped status,
   stderr and fragmented-thought failures before the fixes.
-- [ ] Share scrubbed/bounded activity wording without newer event variants. Route CLI
+- [x] Share scrubbed/bounded activity wording without newer event variants. Route CLI
   status/turn/output events through it, warn once on output error, keep approval dispatch.
-- [ ] Add ACP thought buffer (2000-byte flush threshold); flush remainder at transitions,
+- [x] Add ACP thought buffer (2000-byte flush threshold); flush remainder at transitions,
   cancel and process exit, retaining with_deep propagation. Test failed writes and quiet events.
-- [ ] Run CLI units and activity/ACP groups to green, then commit.
+- [x] Run CLI units and activity/ACP groups to green, then commit.
 
 ## Task 3: preservation and delivery
 
-- [ ] Build CLI helper; run affected CLI, activity/ACP, UI status/smoke and planning parity
+- [x] Build CLI helper; run affected CLI, activity/ACP, UI status/smoke and planning parity
   groups plus engine feed/workspace/planning integrations and two-turn Windows regression.
-- [ ] Desktop build, affected-crate strict Clippy, fmt, layers, locks, secrets; no wasm
+- [x] Desktop build, affected-crate strict Clippy, fmt, layers, locks, secrets; no wasm
   repeat because L0–L2 remain unchanged and no tool/schema generation changes are needed.
-- [ ] One independent full-branch review. Resolve important findings in one RED-to-GREEN pass.
-- [ ] Update roadmap/STATUS/pitfalls if warranted and local devlog. Commit, push named branch
-  and open a draft PR into main. Leave it unmerged; report exact scope and omissions.
+- [x] One independent full-branch review. Resolve important findings in one RED-to-GREEN pass.
+- [x] Update roadmap/STATUS/pitfalls if warranted and local devlog. Commit, push named branch
+  for delivery. Open a draft PR into main, leave it unmerged, and report exact scope and omissions.
 
 ## Execution record
 
@@ -68,3 +68,40 @@ Execute inline as in the earlier approved batches. Windows PowerShell result log
 the skill's shell-only ledger helpers. Task 1 and 2 share no implementation interfaces.
 Task 2's activity helper is consumed by its CLI formatter. Task 3 verifies preservation.
 The sibling craftrules AGENTS.md is absent, as in earlier batches.
+
+### Execution evidence
+
+Task 1: baseline activity smoke passed. The extended card-before-action smoke and Unicode
+waiting-card unit failed with the old status function, then passed with unanswered-card
+precedence. The integration additionally verifies held actions and answered-card recovery.
+An extra render after removing a temporary card fixes stale test click coordinates; no
+production timing or readiness change was needed. An upstream-only submission field was
+removed from the test fixture to retain this fork's card format.
+
+Task 2: exposing the original CLI selected-event formatter provided a behavioral baseline:
+three tests failed for dropped status/turn-end/stderr and absent scrubbed status output.
+ACP tests failed for fragment-per-status behavior and lack of a buffered remainder. Shared
+activity wording, CLI routing and ACP buffering made these pass. Existing builder text,
+quiet events, output-error returns and long Unicode thought preservation also pass.
+Use current event token totals: upstream's newer usage fields are outside this batch.
+
+Same-project ACP implementation hunks were adapted without substituting the whole file;
+the earlier with_deep propagation and CLI human-approval guard remain unchanged. Python
+text-mode patch stdin changed newlines on Windows; binary patch bytes resolved the mismatch.
+PowerShell logs provide the ledger for the shell-only skill helpers on this host.
+
+Task 3: final scoped validation passed 331 distinct Windows tests with zero ignored. See STATUS for groups, checks and omissions. Independent review findings and any follow-ups are recorded in the PR. Delivery target is a draft PR into main, not a merge.
+
+### Independent review resolution
+
+Four Important findings were fixed in one regression-backed pass. External answers now
+arrive on the throttled project worker and only fill matching unanswered cards; stale job
+and project results are rejected. Live stream contents and locked writers remain unchanged.
+CLI workflow events use fallible writers, and one best-effort warning avoids the logger's
+own closed-stream risk. ACP thoughts are parsed in one pass with byte/character bounds;
+program stderr flushes preceding thought under the same lock. Review regressions failed
+before those fixes and passed afterward; the final affected suite was rerun.
+
+Deferred minor: empty TextDelta may add a harmless blank line before a status; the roadmap
+records this separately. Live providers/interactive desktop/Unix remain outside validation.
+No second review was dispatched; regression results and the final scoped suite verify fixes.

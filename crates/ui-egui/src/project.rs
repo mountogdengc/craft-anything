@@ -750,6 +750,8 @@ pub struct Facts {
     pub build_plan: Option<crate::build_plan::View>,
     /// Unreadable records are shown as a problem, never silently replaced by an old checklist.
     pub build_plan_error: Option<String>,
+    /// Confirmed answers read on the project worker; never a replacement for live feed items.
+    pub answered_cards: Vec<(String, String)>,
 }
 
 impl Facts {
@@ -780,6 +782,7 @@ impl Facts {
             },
             build_plan,
             build_plan_error,
+            answered_cards: Vec::new(),
         }
     }
 }
@@ -807,19 +810,45 @@ impl CraftApp {
             ctx.request_repaint_after(wait);
             return;
         }
+        let waiting: std::collections::HashSet<_> = self
+            .state
+            .feed
+            .iter()
+            .filter_map(|item| match item {
+                FeedItem::Ask { request, answer: None } => Some(request.id.clone()),
+                _ => None,
+            })
+            .collect();
         let godot = self.game_engines.as_ref().and_then(|i| i.best(craft_anything_engines::game::Builder::Godot)).map(|i| i.program.clone());
         let good_enough = self.settings.build.good_enough;
         r.wanted = false;
         r.at = Some(std::time::Instant::now());
-        r.job = Some(self.jobs.spawn("Read the project", false, move |_| Ok(Done::Facts(Facts::read(&ws, godot.as_deref(), good_enough)))));
+        r.job = Some(self.jobs.spawn("Read the project", false, move |_| {
+            let mut facts = Facts::read(&ws, godot.as_deref(), good_enough);
+            if !waiting.is_empty() {
+                facts.answered_cards = feed::load(&ws)
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        FeedItem::Ask { request, answer: Some(answer) } if waiting.contains(&request.id) => Some((request.id, answer)),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            Ok(Done::Facts(facts))
+        }));
     }
 
     pub(crate) fn facts_read(&mut self, job: u64, facts: Option<Facts>) {
-        if self.facts_reader.job == Some(job) {
-            self.facts_reader.job = None;
+        if self.facts_reader.job != Some(job) {
+            return;
         }
+        self.facts_reader.job = None;
         if let Some(f) = facts.filter(|f| self.workspace.as_ref().is_some_and(|w| w.root == f.root)) {
+            for (id, shown) in &f.answered_cards {
+                feed::answered(&mut self.state.feed, id, shown);
+            }
             self.facts = f;
+            self.facts_reader.wanted |= self.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { answer: None, .. }));
         }
     }
 
@@ -2795,6 +2824,86 @@ mod one_line_tests {
 #[cfg(test)]
 mod waiting_status_tests {
     use super::*;
+
+    #[test]
+    fn review_pending_cards_keep_the_background_answer_reader_scheduled() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "Waiting", "x", TargetRef::None).unwrap();
+        app.workspace = Some(ws.clone());
+        app.state.feed = vec![FeedItem::Ask { request: review_approval(), answer: None }];
+        app.facts_reader.job = Some(1);
+        app.facts_read(1, Some(Facts { root: ws.root, ..Default::default() }));
+        assert!(app.facts_reader.wanted, "pending cards must be polled again even without new agent events");
+    }
+
+    fn review_approval() -> Request {
+        Request {
+            id: "cross-client-1".into(),
+            kind: RequestKind::Approval,
+            title: "Run a command".into(),
+            detail: String::new(),
+            choices: Vec::new(),
+            allow_text: false,
+            action: Some("commands".into()),
+            created_ms: 0,
+        }
+    }
+
+    #[test]
+    fn review_a_cli_answer_reaches_the_open_feed_without_replacing_streamed_text() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "Cross-client", "A notes app", TargetRef::None).unwrap();
+        let request = review_approval();
+        feed::save(&ws.root, &[FeedItem::Ask { request: request.clone(), answer: None }]).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.workspace = Some(ws.clone());
+        app.state.feed = vec![FeedItem::Ask { request: request.clone(), answer: None }];
+        apply(&mut app.state.feed, &RunEvent::Agent(AgentEvent::TextDelta { text: "live unsaved text".into() }));
+        feed::record_answer(&ws, &request, "Allowed").unwrap();
+        app.refresh_side_panel();
+        let ctx = egui::Context::default();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            app.read_facts(&ctx);
+            for done in app.jobs.poll() {
+                app.handle_done(done);
+            }
+            if matches!(&app.state.feed[0],FeedItem::Ask{answer:Some(answer),..} if answer=="Allowed") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(&app.state.feed[0],FeedItem::Ask{answer:Some(answer),..} if answer=="Allowed"),
+            "an external answer must clear the stale waiting label"
+        );
+        assert!(matches!(app.state.feed.last(),Some(FeedItem::Agent{text,streaming:true}) if text=="live unsaved text"));
+    }
+
+    #[test]
+    fn review_answer_refresh_rejects_stale_jobs_and_other_projects_and_never_clears_answers() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "Answer refresh", "x", TargetRef::None).unwrap();
+        app.workspace = Some(ws.clone());
+        app.state.feed = vec![FeedItem::Ask { request: review_approval(), answer: None }];
+        let facts = Facts { root: ws.root.clone(), answered_cards: vec![("cross-client-1".into(), "Allowed".into())], ..Default::default() };
+        app.facts_reader.job = Some(2);
+        app.facts_read(1, Some(facts.clone()));
+        assert!(matches!(&app.state.feed[0], FeedItem::Ask { answer: None, .. }));
+        let other = Facts { root: ws.root.join("other"), ..facts.clone() };
+        app.facts_reader.job = Some(2);
+        app.facts_read(2, Some(other));
+        assert!(matches!(&app.state.feed[0], FeedItem::Ask { answer: None, .. }));
+        app.facts_reader.job = Some(3);
+        app.facts_read(3, Some(facts));
+        assert!(matches!(&app.state.feed[0],FeedItem::Ask{answer:Some(a),..} if a=="Allowed"));
+        app.facts_reader.job = Some(4);
+        app.facts_read(4, Some(Facts { root: ws.root, ..Default::default() }));
+        assert!(matches!(&app.state.feed[0],FeedItem::Ask{answer:Some(a),..} if a=="Allowed"));
+    }
 
     #[test]
     fn waiting_card_titles_are_bounded_unicode_and_answered_cards_restore_activity() {

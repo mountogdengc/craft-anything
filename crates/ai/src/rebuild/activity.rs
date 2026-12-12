@@ -15,7 +15,7 @@ use std::ops::Range;
 /// Lines kept in memory for the screen; the log has them all.
 const KEPT_LINES: usize = 1000;
 /// The longest line kept, in characters.
-const LONGEST_LINE: usize = 600;
+pub(crate) const LONGEST_LINE: usize = 600;
 /// The longest thing an action names, in characters.
 const LONGEST_OBJECT: usize = 200;
 /// A log this long is set aside as `build-activity.old.log` and a new one started.
