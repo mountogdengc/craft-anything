@@ -733,6 +733,9 @@ complete while required checks or planned work remain unresolved.
 - [x] Backport reviewed upstream agent permission, Clean room inheritance and asset-path guards,
       preserving the native planning extension and locked saves (#2773, #2830, #2866).
       — claimed: Codex, branch bugfix/r5.8-agent-boundaries-20261211
+- [ ] Backport approval waiting status and consistent CLI/ACP progress (#2849, #2901),
+      preserving native planning, agent approval guards and locked saves.
+      — claimed: Codex, branch bugfix/r5.8-run-status-20261211
 - [ ] Account for provider charges when generation succeeds but a subsequent asset save fails.
 - [ ] Deliver saved approval-save failure notices directly to a live conversation; this batch
       preserves the notice on disk and shows it after a feed reload.
