@@ -1,0 +1,66 @@
+# Backend Settings Stability Implementation Plan
+
+> Execute inline with superpowers:executing-plans; one independent whole-branch review.
+
+**Goal:** Newer settings choices survive out-of-order workers; Start uses confirmed roles.
+**Architecture:** One typed, ordered backend snapshot for refresh/model results. Queue role
+choices on the UI controller, save through the existing hub API, and gate the current Start
+entry point before its existing native planning/build path. Do not substitute whole files.
+**Tech Stack:** Safe Rust and current dependencies.
+**Spec:** ../specs/2026-12-11-backend-settings.md
+
+## Global constraints
+
+No dependencies/unsafe/tool/schema changes or agent rediscovery. Keep manifest 6/feed 5/
+planning 1, native planning readiness, strict Incomplete, two-turn no-write, human approval,
+run mode and environment-key handling. Keep locked writers and answer-only updates unchanged.
+Reuse the clean isolated checkout and its own Cargo target cache; primary files stay intact.
+Only affected checks and direct preservation seams; no full workspace/live service/desktop run.
+
+## Review focus
+
+- A refresh delivered after a newer model save must not restore old model/context settings.
+- An old model-save result must not stop or clear the latest save's controls.
+- Multiple role clicks while one save runs must serialize and keep the latest per role.
+- Start during a save must launch once only after confirmation; any failed role save must
+  cancel the deferred start, preserve the Make draft and surface its error.
+- Reads predating successful/failed role saves must not reset the selected builder/extractor;
+  normal planning preparation, live answer patching and locked writers remain authoritative.
+
+## Task 1: ordered settings and confirmed role choices
+
+Files: crates/ui-egui/src/lib.rs, builders.rs, project.rs, jobs.rs;
+settings_ui.rs/headless_parity.rs/smoke.rs only as required by focused fixtures and call sites.
+Interfaces: BackendSnapshot with read/backends/builder/extractor/options/replaced fields;
+read_backends(&AiHub) -> BackendSnapshot and backends(&AiHub) -> Done. Shared application
+gate apply_backends(snapshot, job, roles_saved) -> bool. Queue roles through existing
+set_role; roles_saved_next/roles_saving manage in-flight state and deferred MakeDraft.
+Jobs::next_id provides a floor for stale role reads. Model-save jobs are tracked per backend.
+
+- [ ] Run an existing model/options headless baseline. Add controlled result-order and role/
+  Start regressions, with valid fixtures for the old interface; observe behavioral failures.
+- [ ] Introduce the typed snapshot and common result-order gate. Model/option jobs return
+  snapshots and only the matching save clears its busy state. Keep key-result guards intact.
+- [ ] Queue/deduplicate role choices, saving one at a time. Gate start_make before build
+  preparation, resume exactly once after confirmation, and cancel a deferred start on failure.
+- [ ] Ignore role values from reads started below the completed-save job floor. Exercise
+  newer/older snapshots, save failures, choice replacement and planning entry with stand-ins.
+- [ ] Run affected regressions to green and commit the implementation.
+
+## Task 2: preservation, review and draft PR
+
+- [ ] Run backend/model/role/headless smoke groups and affected Start tests, plus planning
+  view/parity, required readiness/no-write, live answer refresh and locked feed/workspace seams.
+- [ ] CLI/desktop builds as required, strict touched-crate Clippy, fmt, layers, locks, secrets;
+  no repeated wasm/generators unless L0-L2 or tool/schema definitions change.
+- [ ] One independent whole-branch review; fix important findings in one RED-to-GREEN pass.
+- [ ] Update roadmap/STATUS/pitfalls as needed and local devlog. Commit and push named branch,
+  then open a draft PR into main; leave it unmerged and report exact validation omissions.
+
+## Execution record
+
+The user's go-ahead approves the preceding settings-stability design and explicitly excludes
+agent rediscovery. Implementation is inline, as in earlier batches; shell-only ledger helpers
+are replaced by PowerShell command/result logs on this Windows host. These settings changes
+share result/job ordering, so they are one cohesive implementation task rather than separate
+concurrent edits to the same controller. The sibling craftrules AGENTS.md remains absent.

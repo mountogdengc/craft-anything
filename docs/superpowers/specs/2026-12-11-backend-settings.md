@@ -1,0 +1,28 @@
+# Backend settings stability
+
+Approved by the user on 2026-12-11 after the upstream batch review. Adapt same-project
+upstream #1721 (c71cef7d), model/option snapshot ordering (25de66b0), queued role saves and
+Start waiting (e0ac49c7), and stale role-read protection (4edd6c87). Agent rediscovery #2848
+is explicitly deferred.
+
+Newer background settings results win over older snapshots. Model and model-option saves
+participate in the same ordering as settings refreshes, retaining successful choices and
+restoring controls correctly after failure. An older job must not clear a newer save's busy
+state or overwrite a newer model/context choice.
+
+Builder/extractor choices save one job at a time, keeping the latest queued choice for each
+role. A quick Start waits until those choices are confirmed saved, then starts once with the
+confirmed builder. A failed save prevents that deferred build, keeps the person's Make draft
+and reports the failure. A read begun before a role save finished cannot overwrite the
+confirmed role, including the read after a failed save. Normal Start still enters required
+planning preparation; no resume/completion shortcut is introduced.
+
+Keep slow hub reads/saves on workers. Preserve this fork's environment-key handling, human
+approval guards, run-mode propagation, live-answer refresh and native planning extension.
+Keep manifest/feed locks, answer-only updates and formats (manifest 6, feed 5, planning 1).
+No dependency, unsafe, tool/schema, spending-limit or agent-rediscovery changes.
+
+Validate controlled out-of-order result delivery, serialized role writes, deferred Start and
+save failure with headless UI/engine stand-ins. Scope checks to changed behavior and directly
+affected planning/save seams. No full workspace suite, live providers/agents, user projects,
+desktop automation, release packaging or native Unix acceptance.
