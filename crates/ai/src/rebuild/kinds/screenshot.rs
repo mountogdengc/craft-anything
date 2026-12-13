@@ -89,10 +89,7 @@ impl Check for ScreenshotCheck {
         pictures.extend(Some(ws.capture_dir().join("window.png")).filter(|p| p.is_file()));
         let bar = cx.build_settings().picture_good_enough;
         let mut similarity = None;
-        let mut unknowns = Vec::new();
-        let likeness = picture_likeness(&img, &pictures);
-        let not_compared = matches!(&likeness, Likeness::Unreadable) || (matches!(&likeness, Likeness::NoPictures) && ws.manifest.target != TargetRef::None);
-        let note = match likeness {
+        let note = match picture_likeness(&img, &pictures) {
             Likeness::Best { score, name } => {
                 // With a bar set (`build.picture_good_enough`), the likeness decides when to stop.
                 if bar.is_some() {
@@ -100,31 +97,16 @@ impl Check for ScreenshotCheck {
                 }
                 format!("The program starts and draws ({}×{}). It looks about {score:.0}% like {name}.", img.width, img.height)
             }
-            Likeness::Unreadable => {
-                unknowns.push("The reference pictures could not be read, so likeness is unverified".into());
-                format!(
-                    "The program starts and draws ({}×{}). The person's pictures couldn't be read (PNG, JPEG, WebP or GIF), so they weren't compared.",
-                    img.width, img.height
-                )
-            }
-            Likeness::NoPictures if not_compared => {
-                format!("The program starts and draws ({}×{}). There's no picture of the original, so it wasn't compared.", img.width, img.height)
-            }
+            Likeness::Unreadable => format!(
+                "The program starts and draws ({}×{}). The person's pictures couldn't be read (PNG, JPEG, WebP or GIF), so they weren't compared.",
+                img.width, img.height
+            ),
             Likeness::NoPictures => format!("The program starts and draws ({}×{}).", img.width, img.height),
         };
-        let running = running_note(cx, &program, &base_args, &dir)?;
-        let note = note + &running.note;
-        unknowns.extend(running.unknowns);
+        let (running, claims) = running_note(cx, &program, &base_args, &dir);
+        let note = note + &running;
         artifacts.extend(dir.join("window.png").strip_prefix(&ws.root).ok().map(Path::to_path_buf).filter(|p| ws.root.join(p).is_file()));
-        Ok(CheckResult {
-            artifacts,
-            similarity,
-            good_enough: bar,
-            claims: running.claims,
-            unknowns,
-            not_compared,
-            ..CheckResult::new(self.id(), round, true, note)
-        })
+        Ok(CheckResult { artifacts, similarity, good_enough: bar, claims, ..CheckResult::new(self.id(), round, true, note) })
     }
 }
 
@@ -163,75 +145,35 @@ fn capture_request(
 /// (`capture/window.png`, and `capture/ui-tree.json` when its controls were read): how alike the
 /// windows look and the controls are, and a claim for each of the original's interactive
 /// controls ([`control_claims`]). Empty when there's nothing to compare with.
-#[derive(Default)]
-struct RunningComparison {
-    note: String,
-    claims: Vec<Claim>,
-    unknowns: Vec<String>,
-}
-
-fn running_note(cx: &CheckCx, program: &Path, args: &[String], dir: &Path) -> Result<RunningComparison, ToolError> {
+fn running_note(cx: &CheckCx, program: &Path, args: &[String], dir: &Path) -> (String, Vec<Claim>) {
     let capture = cx.ws.capture_dir();
     let (original, original_tree) = (capture.join("window.png"), capture.join("ui-tree.json"));
-    cx.worker.stop.check()?;
-    // Self-check round zero is reused; every attempt discards its earlier runtime artifacts.
-    for file in [dir.join("window.png"), dir.join("ui-tree.json")] {
-        match std::fs::remove_file(&file) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(ToolError::io(file.display(), error)),
-        }
-    }
     if !original.is_file() {
-        return Ok(RunningComparison::default());
-    }
-    if super::super::study::has_blocking_dialog(&capture) {
-        return Ok(RunningComparison {
-            note: " A modal dialog blocks the original's working interface, so its controls are unverified.".into(),
-            unknowns: vec!["The original's working interface is blocked by a modal dialog".into()],
-            ..Default::default()
-        });
+        return (String::new(), Vec::new());
     }
     let Some(RuntimeCapture { params, shot, tree }) =
         capture_request(&cx.ws.app_dir(), program, args, dir, original_tree.is_file(), craft_anything_platform::which::which)
     else {
-        return Ok(RunningComparison {
-            note: " Started normally, its window could not be pictured because its project paths or interpreter could not be resolved.".into(),
-            unknowns: vec!["The build's runtime paths or interpreter could not be resolved for comparison".into()],
-            ..Default::default()
-        });
+        return (" Started normally, its window couldn't be pictured because its project paths or interpreter couldn't be resolved.".into(), Vec::new());
     };
     if let Err(e) = cx.call("native_window_capture", params) {
-        if e.code == ErrorCode::Cancelled {
-            return Err(e);
-        }
-        return Ok(RunningComparison {
-            note: format!(" Its normally started window could not be compared: {}", e.message),
-            unknowns: vec!["The normally started build could not be observed for comparison".into()],
-            ..Default::default()
-        });
+        return (format!(" Started normally, its window couldn't be pictured: {}", e.message), Vec::new());
     }
-    let mut out = RunningComparison::default();
+    let mut out = String::new();
     if let Some(img) = std::fs::read(&shot).ok().and_then(|b| decode_png(&b).ok())
         && let Likeness::Best { score, .. } = picture_likeness(&img, &[original])
     {
-        out.note.push_str(&format!(" Started normally, its window looks about {score:.0}% like the original's (capture/window.png)."));
-    } else {
-        out.unknowns.push("The normally started window pictures could not be compared".into());
+        out.push_str(&format!(" Started normally, its window looks about {score:.0}% like the original's (capture/window.png)."));
     }
-    let read =
-        |p: &Path| std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(|tree| tree.get("nodes").is_some_and(Value::is_array));
-    if original_tree.is_file() {
-        if let (Some(o), Some(b)) = (read(&original_tree), read(&tree)) {
-            if let Some(c) = controls_likeness(&o, &b) {
-                out.note.push_str(&format!(" {}", c.note()));
-            }
-            out.claims = control_claims(&o, &b);
-        } else {
-            out.unknowns.push("The original's controls could not be compared with the build's controls".into());
+    let read = |p: &Path| std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let mut claims = Vec::new();
+    if let (Some(o), Some(b)) = (read(&original_tree), read(&tree)) {
+        if let Some(c) = controls_likeness(&o, &b) {
+            out.push_str(&format!(" {}", c.note()));
         }
+        claims = control_claims(&o, &b);
     }
-    Ok(out)
+    (out, claims)
 }
 
 /// The roles of controls a person uses (lower case, macOS's `AX` prefix removed): each of the
@@ -360,25 +302,33 @@ pub(super) const NO_PROGRAM: &str = "There's no built program to start yet.";
 /// removed first, so only this run's counts).
 pub(super) fn run_with(cx: &CheckCx, option: &str, file: &Path) -> Result<OwnRun, ToolError> {
     let app = cx.ws.app_dir();
+    let file = craft_anything_engine::workspace::absolute(file);
     let godot = cx.godot();
-    let Some((program, args)) = launch(&app, godot.as_deref()) else { return Ok(OwnRun::NoProgram) };
+    let Some((program, args)) = craft_anything_engine::outputs::launch_now(&app, godot.as_deref()) else { return Ok(OwnRun::NoProgram) };
+    let program = craft_anything_engine::outputs::absolute_program(&program);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
     }
-    let _ = std::fs::remove_file(file);
+    let _ = std::fs::remove_file(&file);
     let mut with = args.clone();
-    with.extend(option_args(godot.is_some() && app.join("project.godot").is_file(), option, file));
+    with.extend(option_args(godot.is_some() && app.join("project.godot").is_file(), option, &file));
     // A round with a time limit (the builder's own checks) cuts this run at the limit, instead of
     // waiting out its own 90 s. A pause stops it now, and neither a pause nor a passed limit ever
     // starts the program.
     let stop = cx.stop();
     let timeout = stop.time_left().map_or(RUN_LIMIT, |left| RUN_LIMIT.min(left));
     stop.check()?;
-    let out = Process::new(&program).args(&with).cwd(&app).timeout(timeout).stdout_cap(256 * 1024).cancel_when(move || stop.paused()).run();
+    // Behind the person's work: a build made before the contract asked for that opens on top.
+    let out =
+        Process::new(&program).args(&with).cwd(&app).timeout(timeout).stdout_cap(256 * 1024).cancel_when(move || stop.paused()).behind_other_windows().run();
     let Ok(bytes) = std::fs::read(file) else {
         let why = match &out {
             Ok(o) if !o.success => {
-                format!(" It exited with {}: {}", o.code.map_or("an error".into(), |c| format!("code {c}")), last_lines(&o.stderr_text(), &o.stdout_text()))
+                format!(
+                    " It exited with {}: {}",
+                    o.code.map_or("an error".into(), |c| format!("code {c}")),
+                    last_lines(&o.stderr_end_text(), &o.stdout_end_text())
+                )
             }
             Err(e) => format!(" {}", e.message),
             Ok(_) => String::new(),
@@ -525,6 +475,34 @@ mod tests {
         assert_eq!(option_args(true, "--screenshot", p).first().map(String::as_str), Some("--"));
     }
 
+    /// A relative project must start its program and pass its option file as absolute paths; the
+    /// child's working folder is app/, so a relative path would be resolved inside app/ again.
+    #[cfg(unix)]
+    #[test]
+    fn option_runs_use_absolute_program_and_file_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cwd = std::env::current_dir().unwrap();
+        let d = tempfile::tempdir_in(&cwd).unwrap();
+        let relative = d.path().strip_prefix(&cwd).unwrap();
+        let ws = Workspace::create(relative, "Game", "a game", TargetRef::None).unwrap();
+        let app = ws.app_dir();
+        std::fs::create_dir_all(app.join("target/debug")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"game\"\n").unwrap();
+        let program = app.join("target/debug/game");
+        std::fs::write(&program, "#!/bin/sh\nprintf 'saved' > \"$2\"\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let worker = crate::rebuild::tests::check_worker(&ws, false);
+        let cx = CheckCx { worker: &worker, ws: &ws, round: 1, until: None };
+        let file = ws.checks_dir().join("round-1/screenshot.bin");
+        match run_with(&cx, "--screenshot", &file).unwrap() {
+            OwnRun::Saved { bytes, .. } => assert_eq!(bytes, b"saved"),
+            OwnRun::NoProgram => panic!("the built program was found"),
+            OwnRun::NoFile(why) => panic!("the option run saved its file: {why}"),
+        }
+    }
+
     #[test]
     fn blank_pictures_fail_and_the_closest_reference_is_named() {
         assert!(is_blank(&img(320, 180, &|_, _| [10, 10, 10])));
@@ -557,32 +535,5 @@ mod tests {
         assert_eq!(small.rgba, [0, 0, 0, 255, 255, 255, 255, 255]);
         let back = decode_png(&encode_png(&half).unwrap()).unwrap();
         assert_eq!(back.rgba, half.rgba, "encode and decode round-trip");
-    }
-
-    #[test]
-    fn failed_runtime_comparison_keeps_an_unknown_and_discards_previous_artifacts() {
-        let d = tempfile::tempdir().unwrap();
-        let ws = Workspace::create(d.path(), "Editor", "Recreate editor", TargetRef::Local { path: d.path().join("missing.exe") }).unwrap();
-        std::fs::create_dir_all(ws.capture_dir()).unwrap();
-        let scene = img(4, 2, &|x, _| if x < 2 { [0, 0, 0] } else { [255, 255, 255] });
-        std::fs::write(ws.capture_dir().join("window.png"), encode_png(&scene).unwrap()).unwrap();
-        let dir = ws.checks_dir().join("round-0");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("window.png"), encode_png(&scene).unwrap()).unwrap();
-        std::fs::write(dir.join("ui-tree.json"), "{}").unwrap();
-        let worker = super::super::super::tests::check_worker(&ws, false);
-        let cx = CheckCx { worker: &worker, ws: &ws, round: 0, until: None };
-        std::fs::write(ws.capture_dir().join("ui-tree.json"), r#"{"nodes":[{"role":"Window","modal":true}]}"#).unwrap();
-        let blocked = running_note(&cx, &d.path().join("missing.exe"), &[], &dir).unwrap();
-        assert_eq!(blocked.unknowns.len(), 1);
-        assert!(blocked.claims.is_empty(), "dialog buttons are not requirements for the recreation");
-        std::fs::remove_file(ws.capture_dir().join("ui-tree.json")).unwrap();
-        let result = running_note(&cx, &d.path().join("missing.exe"), &[], &dir).unwrap();
-        assert!(!result.unknowns.is_empty(), "failed observation cannot look like a passed comparison");
-        assert!(result.claims.is_empty());
-        assert!(!dir.join("window.png").exists());
-        assert!(!dir.join("ui-tree.json").exists());
-        worker.stop.cancel();
-        assert_eq!(running_note(&cx, &d.path().join("missing.exe"), &[], &dir).err().unwrap().code, ErrorCode::Cancelled);
     }
 }

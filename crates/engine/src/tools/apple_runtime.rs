@@ -184,19 +184,6 @@ pub(super) fn ui_tree(ctx: &mut Ctx<'_>, pid: u32, max_nodes: usize) -> Result<V
     }
 }
 
-/// Locate a windowed process by its exact executable path, without starting or closing it.
-pub(super) fn running_program(ctx: &mut Ctx<'_>, program: &std::path::Path) -> Result<Option<u32>, ToolError> {
-    #[cfg(windows)]
-    {
-        windows::running_program(ctx, program)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (ctx, program);
-        Err(ToolError::new(ErrorCode::FeatureMissing, "Reusing an open program for capture is currently supported on Windows."))
-    }
-}
-
 fn runtime_ui_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ObserveUiParams = parse_params(params)?;
     #[cfg(target_os = "macos")]
@@ -340,9 +327,10 @@ mod macos {
         if !exe.is_absolute() {
             return Err(ToolError::invalid("executable must be an absolute path"));
         }
-        let lldb = craft_anything_engines::locate("lldb", &ctx.session.settings.engines.tools, &ctx.session.settings.engine_store_dir()).ok_or_else(|| {
-            ToolError::new(ErrorCode::EngineMissing, "lldb was not found.")
-                .with_remediation("Install the macOS command-line developer tools (xcode-select --install).")
+        let lldb = super::super::external_disasm_tools::locate_as(ctx, "lldb", ErrorCode::EngineMissing).map_err(|e| {
+            let fix =
+                format!("{} LLDB comes with the macOS command-line developer tools (xcode-select --install).", e.remediation.as_deref().unwrap_or_default());
+            e.with_remediation(fix)
         })?;
 
         single_line(&p)?;
@@ -544,30 +532,6 @@ mod windows {
 
     /// Reads or drives one process's UI Automation tree; the request arrives as JSON on stdin.
     const UI_PS1: &str = include_str!("apple_runtime/native_ui_windows.ps1");
-
-    pub(super) fn running_program(ctx: &mut Ctx<'_>, program: &std::path::Path) -> Result<Option<u32>, ToolError> {
-        let result = run(ctx, &json!({"command": "find_program", "program": program}), Duration::from_secs(10))?;
-        single_running_pid(result)
-    }
-
-    fn single_running_pid(result: Value) -> Result<Option<u32>, ToolError> {
-        let pids: Vec<u32> = serde_json::from_value(result.get("pids").cloned().unwrap_or(Value::Null))
-            .map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("The running-program lookup returned invalid process ids: {e}")))?;
-        if pids.len() > 1 {
-            return Err(ToolError::invalid("More than one windowed process is running this program.")
-                .with_remediation("Keep one instance of the original open, then try again."));
-        }
-        Ok(pids.first().copied())
-    }
-
-    #[test]
-    fn running_program_selection_requires_one_unambiguous_process() {
-        assert_eq!(single_running_pid(json!({"pids": []})).unwrap(), None);
-        assert_eq!(single_running_pid(json!({"pids": [42]})).unwrap(), Some(42));
-        assert!(single_running_pid(json!({"pids": [42, 43]})).is_err());
-        assert!(single_running_pid(json!({"pids": ["wrong"]})).is_err());
-        assert!(single_running_pid(json!({})).is_err());
-    }
 
     fn env(ctx: &Ctx<'_>) -> Environment {
         Environment { clean_room: ctx.session.clean_room(), engine: "ui-automation".into(), engine_version: None, host: host_triple(), language_id: None }
@@ -772,6 +736,58 @@ mod tests {
             .call("apple_calls_observe", json!({"executable": "/bin/true", "breakpoints": [{"kind": "function", "name": "main"}], "duration_ms": 1}), granted())
             .unwrap_err();
         assert_eq!(err.code, craft_anything_evidence::ErrorCode::BadInput);
+    }
+
+    /// Exercise the real debugger with a program we own. Running this needs the macOS developer
+    /// tools and a host that permits lldb to launch a locally compiled executable.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs macOS developer tools and permission to launch the debugger"]
+    fn lldb_records_our_probe_and_refuses_a_non_executable() {
+        use craft_anything_evidence::ErrorCode;
+        use craft_anything_platform::process::Process;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("probe.c");
+        let executable = root.path().join("probe");
+        std::fs::write(
+            &source,
+            r#"
+                __attribute__((noinline)) static int alpha(void) { return 1; }
+                __attribute__((noinline)) static int beta(void) { return 2; }
+
+                int main(void) {
+                    int first = alpha();
+                    int second = beta();
+                    return first + second == 3 ? 0 : 1;
+                }
+            "#,
+        )
+        .unwrap();
+        Process::new("xcrun").args(["clang", "-O0", "-g"]).arg(&source).arg("-o").arg(&executable).timeout(Duration::from_secs(30)).run_checked().unwrap();
+
+        let engine = Engine::new(crate::testing::live_session());
+        let observe = |executable: &std::path::Path| {
+            engine.call(
+                "apple_calls_observe",
+                json!({
+                    "executable": executable,
+                    "breakpoints": [
+                        {"kind": "function", "name": "alpha"},
+                        {"kind": "function", "name": "beta"}
+                    ]
+                }),
+                granted(),
+            )
+        };
+        let output = observe(&executable).unwrap().to_json();
+        assert_eq!(output["result"]["hits"], json!([{"function": "alpha"}, {"function": "beta"}]), "{output}");
+        assert_eq!(output["result"]["exit_code"], 0, "{output}");
+
+        let error = observe(&source).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ProgramFailed, "{error:?}");
+        assert!(error.remediation.is_some(), "{error:?}");
     }
 
     #[cfg(windows)]

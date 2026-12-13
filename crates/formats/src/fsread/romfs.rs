@@ -15,11 +15,12 @@ fn align16(n: usize) -> Option<usize> {
 /// Name field length (NUL-terminated, rounded up to 16), and the trimmed name.
 fn name_at(data: &[u8], off: usize, max_name: usize) -> Option<(String, usize)> {
     let rest = data.get(off..)?;
-    let end = rest.iter().take(max_name.clamp(1, 1024)).position(|&b| b == 0)?;
+    let end = rest.iter().take(max_name.min(1024) + 1).position(|&b| b == 0)?;
     let name = String::from_utf8_lossy(rest.get(..end)?).into_owned();
     Some((name, align16(end + 1)?))
 }
 
+/// Read a ROMFS image within the caller's recovery limits.
 pub fn read(data: &[u8], limits: &Limits) -> FsImage {
     let mut img = FsImage::new("romfs");
     let r = Reader::new(data);
@@ -52,7 +53,7 @@ pub fn read(data: &[u8], limits: &Limits) -> FsImage {
     let mut visited = BTreeSet::new();
     // A dot-named root is the container itself, not a child to skip with `.` and `..`.
     let root_container = r.u32_be(root).is_some_and(|kind| kind & 7 == 1)
-        && root.checked_add(16).and_then(|at| name_at(data, at, limits.max_name)).is_some_and(|(name, _)| name == "." || name.is_empty());
+        && root.checked_add(16).and_then(|at| name_at(data, at, limits.max_name.max(1))).is_some_and(|(name, _)| name == "." || name.is_empty());
     if root_container {
         visited.insert(root);
         let first = root.checked_add(4).and_then(|at| r.u32_be(at)).unwrap_or(0) as usize;
@@ -113,6 +114,64 @@ fn walk(data: &[u8], first: usize, parent: &str, limits: &Limits, img: &mut FsIm
                         walk(data, spec, &path, limits, img, visited, depth + 1);
                     }
                 }
+                0 => {
+                    // Hard link: `spec` points at the target header. Resolve
+                    // (bounded, cycle-checked) and emit the target's entry here.
+                    let mut target_off = spec;
+                    let mut resolved: Option<(usize, usize, usize, usize)> = None;
+                    let mut seen: BTreeSet<usize> = BTreeSet::new();
+                    let mut steps = 0usize;
+                    while target_off != 0 && steps <= limits.max_depth + 1 {
+                        if !target_off.is_multiple_of(16) || r.slice(target_off, 16).is_none() {
+                            break;
+                        }
+                        if !seen.insert(target_off) {
+                            // cycle in hard-link chain
+                            break;
+                        }
+                        let Some(raw) = r.u32_be(target_off) else {
+                            break;
+                        };
+                        let tft = (raw & 0x7) as usize;
+                        if tft != 0 {
+                            let tsize = r.u32_be(target_off + 8).unwrap_or(0) as usize;
+                            let Some((_, tnamelen)) = name_at(data, target_off + 16, limits.max_name) else {
+                                break;
+                            };
+                            resolved = Some((target_off, tft, tsize, tnamelen));
+                            break;
+                        }
+                        target_off = r.u32_be(target_off + 4).unwrap_or(0) as usize;
+                        steps += 1;
+                    }
+                    match resolved {
+                        Some((_toff, 1, _tsize, _)) => {
+                            img.entries.push(FsEntry::dir(path.clone()));
+                        }
+                        Some((toff, 2 | 3, tsize, tnamelen)) => {
+                            let target_ftype = r.u32_be(toff).unwrap_or(0) & 0x7;
+                            let payload = (tsize as u64 <= limits.max_file_bytes && img.bytes.saturating_add(tsize as u64) <= limits.max_total_bytes)
+                                .then_some(toff + 16)
+                                .and_then(|start| start.checked_add(tnamelen))
+                                .and_then(|start| r.slice(start, tsize));
+                            if payload.is_some() {
+                                img.bytes = img.bytes.saturating_add(tsize as u64);
+                            } else {
+                                img.warn(format!("{path}: entry data not recovered (size/bounds)"));
+                                img.complete = false;
+                            }
+                            if target_ftype == 2 {
+                                img.entries.push(FsEntry::file(path, tsize as u64, payload.map(<[u8]>::to_vec)));
+                            } else {
+                                let symlink_target = payload.map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+                                img.entries.push(FsEntry { path, kind: super::FsKind::Symlink, size: tsize as u64, symlink_target, data: None });
+                            }
+                        }
+                        _ => {
+                            img.entries.push(FsEntry { path, kind: super::FsKind::Other, size: 0, symlink_target: None, data: None });
+                        }
+                    }
+                }
                 2 | 3 => {
                     let payload = (size as u64 <= limits.max_file_bytes && img.bytes.saturating_add(size as u64) <= limits.max_total_bytes)
                         .then_some(off + 16)
@@ -141,6 +200,27 @@ fn walk(data: &[u8], first: usize, parent: &str, limits: &Limits, img: &mut FsIm
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A zero name budget rejects stored names while still recognizing root containers.
+    #[test]
+    fn zero_name_limit_preserves_root_recognition() {
+        let limits = Limits { max_name: 0, ..Limits::default() };
+        let mut file = craft_anything_testkit::firmware::romfs_image();
+        file[32..36].copy_from_slice(&2u32.to_be_bytes());
+        file[36..44].fill(0);
+        file[48..50].copy_from_slice(b"a\0");
+        let image = read(&file, &limits);
+        assert!(image.entries.is_empty());
+        assert!(!image.complete);
+        for name in [b".\0".as_slice(), b"\0".as_slice()] {
+            let mut directory = file.clone();
+            directory[32..36].copy_from_slice(&1u32.to_be_bytes());
+            directory[48..48 + name.len()].copy_from_slice(name);
+            let image = read(&directory, &limits);
+            assert!(image.entries.is_empty());
+            assert!(image.complete, "{:?}", image.warnings);
+        }
+    }
 
     fn wide_image(count: usize, cycle: Option<u32>) -> Vec<u8> {
         fn put(data: &mut [u8], at: usize, value: u32) {
@@ -199,6 +279,37 @@ mod tests {
             assert_eq!(cyclic.entries, image.entries);
             assert!(cyclic.warnings.iter().any(|warning| warning.contains("header cycle")));
         }
+    }
+
+    /// Names at the configured byte limit fit while longer names stop recovery.
+    #[test]
+    fn name_limit_counts_name_bytes_without_terminator() {
+        let mut data = craft_anything_testkit::firmware::romfs_image();
+        let limits = Limits { max_name: 12, ..Limits::default() };
+        data[80..92].copy_from_slice(b"readme12.txt");
+        data[92] = 0;
+        let image = read(&data, &limits);
+        assert!(image.complete, "{:?}", image.warnings);
+        assert!(image.entries.iter().any(|entry| entry.path == "readme12.txt"));
+        data[92] = b'x';
+        data[93] = 0;
+        assert!(!read(&data, &limits).complete);
+    }
+
+    #[test]
+    fn romfs_hardlink_entry_resolves_to_target() {
+        let mut bytes = wide_image(2, None);
+        let first = 96usize;
+        let second = 144usize;
+        bytes[second..second + 4].copy_from_slice(&0u32.to_be_bytes());
+        bytes[second + 4..second + 8].copy_from_slice(&(first as u32).to_be_bytes());
+        bytes[second + 8..second + 12].copy_from_slice(&0u32.to_be_bytes());
+        let image = read(&bytes, &Limits::default());
+        assert!(image.complete, "{:?}", image.warnings);
+        let e = image.entries.iter().find(|e| e.path == "item00001").expect("hardlink entry");
+        assert_eq!(e.kind, super::super::FsKind::File);
+        assert_eq!(e.size, 1);
+        assert_eq!(e.data.as_deref(), Some(&[0u8][..]));
     }
 
     #[test]

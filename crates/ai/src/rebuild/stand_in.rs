@@ -54,7 +54,6 @@ impl StandIns {
                 tx,
                 feed: feed.clone(),
             });
-            let snapshot = Mutex::new(feed.lock().unwrap_or_else(PoisonError::into_inner).items().to_vec());
             let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
             Ok(RebuildRun {
                 activity,
@@ -65,7 +64,6 @@ impl StandIns {
                 preview: Arc::default(),
                 notes: Arc::default(),
                 clean_room,
-                snapshot,
                 feed,
                 root: ws.root.clone(),
                 started: std::time::Instant::now(),
@@ -88,9 +86,11 @@ impl StandIns {
     pub fn send(&self, root: &Path, e: RunEvent) -> bool {
         let all = self.started.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(h) = all.iter().rev().find(|h| h.root == root) else { return false };
-        h.feed.lock().unwrap_or_else(PoisonError::into_inner).record(&e);
+        let mut feed = h.feed.lock().unwrap_or_else(PoisonError::into_inner);
+        feed.record(&e);
         let done = matches!(e, RunEvent::Finished { .. });
         let _ = h.tx.send(e);
+        drop(feed);
         if done {
             h.running.store(false, Ordering::SeqCst);
         }

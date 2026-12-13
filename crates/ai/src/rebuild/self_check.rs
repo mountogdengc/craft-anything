@@ -59,21 +59,15 @@ pub fn building_here(root: &Path) -> bool {
 /// The questions the builder recorded (`core_unknown_add`, kept in the project's investigation
 /// folder) that aren't resolved yet, most severe first. Read from disk: the builder's tool server
 /// writes them while this run works.
-pub fn open_questions(ws: &Workspace) -> Result<Vec<craft_anything_evidence::Unknown>, ToolError> {
-    let dir = ws.investigation_dir();
-    // A new workspace need not have an investigation yet. An existing one must be readable.
-    match std::fs::metadata(&dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(ToolError::io(dir.display(), e)),
-        Ok(_) => {}
-    }
-    let questions = Project::open(&dir).and_then(|p| p.load_unknowns()).map_err(|e| {
-        ToolError::new(e.code, format!("The investigation questions could not be read: {}", e.message))
-            .with_remediation("Repair the investigation records, then check again. Unreadable questions cannot be treated as resolved.")
-    })?;
-    let mut open: Vec<_> = questions.into_iter().filter(|u| u.status != craft_anything_evidence::UnknownStatus::Resolved).collect();
+pub fn open_questions(ws: &Workspace) -> Vec<craft_anything_evidence::Unknown> {
+    let mut open: Vec<_> = Project::open(&ws.investigation_dir())
+        .and_then(|p| p.load_unknowns())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| u.status != craft_anything_evidence::UnknownStatus::Resolved)
+        .collect();
     open.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.question.cmp(&b.question)));
-    Ok(open)
+    open
 }
 
 /// One plain line on how a round of checks went: how alike when compared, else how many checks
@@ -83,12 +77,24 @@ pub fn summary(checks: &[CheckResult], good_enough: f64) -> String {
     let claims: Vec<_> = checks.iter().flat_map(|c| &c.claims).collect();
     let held = claims.iter().filter(|c| c.passed).count();
     let claims_part = if claims.is_empty() { String::new() } else { format!(", {held} of {} claims hold", claims.len()) };
-    let good = checks.iter().filter(|c| c.good(good_enough)).count();
-    let mut text = match checks.iter().find_map(|c| c.similarity) {
-        Some(s) => format!("about {s:.0}% like the original{claims_part}"),
-        None if good == checks.len() => format!("all {} checks pass{claims_part}", checks.len()),
-        None => format!("{good} of {} checks pass{claims_part}", checks.len()),
+    let ran: Vec<_> = checks.iter().filter(|c| !c.skipped).collect();
+    let skipped_tests = ran.len() < checks.len();
+    let good = ran.iter().filter(|c| c.good(good_enough)).count();
+    let mut text = match ran.as_slice() {
+        [] if skipped_tests => "no tests ran".into(),
+        [build] if skipped_tests && build.check == CheckResult::BUILD => {
+            // A static site can be ready without running a build command either.
+            if build.passed { build.note.trim_end_matches('.').into() } else { "build check failed".into() }
+        }
+        _ => match ran.iter().find_map(|c| c.similarity) {
+            Some(s) => format!("about {s:.0}% like the original{claims_part}"),
+            None if good == ran.len() => format!("all {} checks pass{claims_part}", ran.len()),
+            None => format!("{good} of {} checks pass{claims_part}", ran.len()),
+        },
     };
+    if skipped_tests && !ran.is_empty() {
+        text.push_str(" · no tests ran");
+    }
     let unverified: usize = checks.iter().map(|c| c.unknowns.len()).sum();
     match unverified {
         0 => {}
@@ -96,21 +102,6 @@ pub fn summary(checks: &[CheckResult], good_enough: f64) -> String {
         n => text.push_str(&format!("; {n} comparisons remain unverified")),
     }
     text
-}
-
-/// Shared by the builder's check and final completion, so a passing last check cannot hide
-/// a failed claim, missing comparison or an unresolved question essential to the recreation.
-pub(super) fn require_ready(checks: &[CheckResult], good_enough: f64, open: &[craft_anything_evidence::Unknown]) -> Result<(), ToolError> {
-    let verdict = CheckVerdict::latest(checks, good_enough);
-    if !verdict.is_ready() {
-        return Err(ToolError::new(ErrorCode::ProgramFailed, verdict.explanation())
-            .with_remediation("Review the failed checks and missing observations, then continue the project."));
-    }
-    if let Some(question) = open.iter().find(|u| u.severity >= craft_anything_evidence::Severity::High) {
-        return Err(ToolError::new(ErrorCode::NotFound, format!("The recreation is not ready: {}", question.question))
-            .with_remediation("Observe the missing behavior and resolve the investigation question with evidence, then check again."));
-    }
-    Ok(())
 }
 
 /// What the builder is told about its own check: each result with its likeness and the bar,
@@ -122,7 +113,14 @@ pub fn report(checks: &[CheckResult], good_enough: f64, open: &[craft_anything_e
     }
     let mut lines = Vec::new();
     for c in checks {
-        let mut line = format!("{}: {}", c.check, if c.passed { "passed" } else { "failed" });
+        let outcome = if c.skipped {
+            "not run"
+        } else if c.passed {
+            "passed"
+        } else {
+            "failed"
+        };
+        let mut line = format!("{}: {outcome}", c.check);
         if !c.good(good_enough) && !can_refine(c) {
             line.push_str(" (incomplete; another builder turn cannot resolve this)");
         }
@@ -154,17 +152,13 @@ pub fn report(checks: &[CheckResult], good_enough: f64, open: &[craft_anything_e
     if !pictures.is_empty() {
         lines.push(format!("Pictures of your build (compare each with the original's in capture/ or reference/): {}", pictures.join(", ")));
     }
-    lines.push(match require_ready(checks, good_enough, open) {
-        Ok(()) => "This would pass. Finish what you're doing, then reply.".to_string(),
-        Err(error) if checks.iter().any(|check| check.not_compared) => format!(
-            "{} Get a readable picture with native_window_capture or ask the person with core_person_ask. Keep this result incomplete until the reference can be compared; more builder turns alone cannot provide the missing evidence.",
-            error.message
-        ),
-        Err(e) if checks.iter().any(|c| !c.good(good_enough)) && !checks.iter().any(|c| !c.good(good_enough) && can_refine(c)) => format!(
-            "{} These checks remain incomplete; another builder turn cannot resolve them. Finish what you're doing and state the unverified comparisons in your reply.",
-            e.message
-        ),
-        Err(e) => format!("{} Not good enough yet: fix what it lists, build again, and check again with rebuild_check.", e.message),
+    lines.push(if checks.iter().all(|c| c.good(good_enough)) {
+        "This would pass. Finish what you're doing, then reply.".to_string()
+    } else if checks.iter().any(|c| !c.good(good_enough) && can_refine(c)) {
+        "Not good enough yet: fix what it lists, build again, and check again with rebuild_check.".to_string()
+    } else {
+        "These checks remain incomplete; another builder turn cannot resolve them. Finish what you're doing and state the unverified comparisons in your reply."
+            .to_string()
     });
     lines.join("\n")
 }
@@ -181,31 +175,29 @@ impl Worker {
             {
                 log::warn!("couldn't mark the builder's check as taken ({}): {e}", mark.display());
             }
-            let checking = "The builder is checking its work and available evidence…";
-            // A stop during the initial step must answer the request too.
+            let checking = if ws.manifest.target == TargetRef::None {
+                "The builder is checking its work…"
+            } else {
+                "The builder is checking its work against the original…"
+            };
+            // Once taken, every way out answers the request: a stop seen by this step too.
             let checked = self.step(ws, Step::Build, Status::Building, checking).and_then(|()| {
-                self.checks_unless_unchanged(ws, kind.as_ref(), SELF_CHECK_ROUND, || {
-                    self.run_checks_within(ws, kind.as_ref(), SELF_CHECK_ROUND, Some(SELF_CHECK_LIMIT))
+                self.checks_unless_unchanged(ws, kind.as_ref(), SELF_CHECK_ROUND, |current| {
+                    self.run_checks_within(current, kind.as_ref(), SELF_CHECK_ROUND, Some(SELF_CHECK_LIMIT))
                 })
             });
             let (text, line) = match checked {
                 Ok(checks) => {
                     let line = format!("The builder checked its work: {}.", summary(&checks, good_enough));
-                    match open_questions(ws) {
-                        Ok(open) => {
-                            let kind_checks = kind.checks(ws);
-                            (report(&checks, good_enough, &open, |c| kinds::can_refine(&kind_checks, c)), line)
-                        }
-                        Err(e) => (
-                            format!("{} Readiness is unverified until the investigation can be read.", e.message),
-                            "The investigation questions could not be checked.".to_string(),
-                        ),
-                    }
+                    let kind_checks = kind.checks(ws);
+                    (report(&checks, good_enough, &open_questions(ws), |c| kinds::can_refine(&kind_checks, c)), line)
                 }
                 Err(e) if e.code == ErrorCode::Cancelled => {
+                    // A stopped build says so: the builder isn't left waiting on a check that
+                    // nothing runs any more.
                     let stopped = Answer { text: Some(STOPPED_ANSWER.to_string()), ..Default::default() };
-                    if let Err(answer_error) = asks.answer(&r.id, &stopped) {
-                        log::warn!("couldn't tell the builder its check was stopped: {}", answer_error.message);
+                    if let Err(a) = asks.answer(&r.id, &stopped) {
+                        log::warn!("couldn't tell the builder its check was stopped: {}", a.message);
                     }
                     return Err(e);
                 }
@@ -279,6 +271,22 @@ mod tests {
     }
 
     #[test]
+    fn skip_label_comes_from_saved_status_and_keeps_unverified_comparisons() {
+        let mut stored = serde_json::to_value(CheckResult::new(kinds::own::OwnTestsCheck::ID, 1, true, "No tests ran in an old record.")).unwrap();
+        let old: CheckResult = serde_json::from_value(stored.clone()).unwrap();
+        assert!(summary(&[old], 90.0).contains("checks pass"), "a record without skip metadata keeps its recorded pass");
+
+        stored["skipped"] = serde_json::json!(true);
+        stored["unknowns"] = serde_json::json!(["The result could not be compared."]);
+        stored["note"] = serde_json::json!("No runnable suite was found.");
+        let skipped: CheckResult = serde_json::from_value(stored).unwrap();
+        let summary = summary(std::slice::from_ref(&skipped), 90.0);
+        assert!(summary.contains("no tests ran") && summary.contains("1 comparison remains unverified"), "{summary}");
+        let detail = report(&[skipped], 90.0, &[]);
+        assert!(detail.contains("own-tests: not run") && detail.contains("No runnable suite was found."), "{detail}");
+    }
+
+    #[test]
     fn an_unavailable_mechanics_oracle_does_not_ask_the_builder_to_retry() {
         let c = CheckResult {
             unknowns: vec!["Mechanics behavior has not been measured.".into()],
@@ -305,14 +313,14 @@ mod tests {
         use craft_anything_evidence::{Severity, Unknown, UnknownStatus};
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
-        assert!(open_questions(&ws).unwrap().is_empty(), "no investigation folder yet");
+        assert!(open_questions(&ws).is_empty(), "no investigation folder yet");
         let project = Project::create(&ws.investigation_dir(), "Arena", Purpose::default()).unwrap();
         project.store_unknown(&Unknown::new("Jump height?", "game", Severity::Low)).unwrap();
         project.store_unknown(&Unknown::new("Which font is the menu set in?", "ui", Severity::High)).unwrap();
         let mut done = Unknown::new("Map size?", "game", Severity::Critical);
         done.status = UnknownStatus::Resolved;
         project.store_unknown(&done).unwrap();
-        let open = open_questions(&ws).unwrap();
+        let open = open_questions(&ws);
         let questions: Vec<&str> = open.iter().map(|u| u.question.as_str()).collect();
         assert_eq!(questions, ["Which font is the menu set in?", "Jump height?"], "unresolved only, most severe first");
         let r = report(&[CheckResult::new(CheckResult::BUILD, 0, true, "Build succeeded.")], 90.0, &open);

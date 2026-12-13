@@ -6,7 +6,6 @@
 //! Any agent (ours or an external one over MCP) keeps them current so long investigations survive
 //! context limits, restarts and handoffs between agents.
 
-use crate::build_plan::BuildPlan;
 use crate::journal;
 use crate::project::write_atomic;
 use crate::session::Session;
@@ -16,8 +15,7 @@ use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -170,7 +168,7 @@ pub enum HypothesisStatus {
     Abandoned,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Hypothesis {
     pub id: String,
     pub claim: String,
@@ -185,32 +183,21 @@ pub struct Hypothesis {
     pub notes: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
     pub id: String,
     pub statement: String,
     pub evidence_ids: Vec<String>,
-    #[schemars(with = "ConfidenceParam")]
     pub confidence: Confidence,
 }
 
-pub const INVESTIGATION_VERSION: u32 = 1;
-const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
-const INVESTIGATION_STEPS: &[crate::versioned::Step<Value>] = &[investigation_v0_to_v1];
-const _: () = assert!(INVESTIGATION_STEPS.len() == INVESTIGATION_VERSION as usize);
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Investigation {
-    #[serde(default = "investigation_version")]
-    pub version: u32,
     pub revision: u64,
     #[serde(default)]
     pub brief: Option<Brief>,
     #[serde(default)]
     pub plan: Vec<PlanStep>,
-    /// Read-only compatibility projection supplied by native extensions.
-    #[serde(skip)]
-    pub build_plan: Option<BuildPlan>,
     #[serde(default)]
     pub hypotheses: Vec<Hypothesis>,
     #[serde(default)]
@@ -221,95 +208,50 @@ pub struct Investigation {
     pub updated: Option<String>,
 }
 
-fn investigation_version() -> u32 {
-    INVESTIGATION_VERSION
+#[derive(Default)]
+struct CachedInvestigation {
+    value: Investigation,
+    /// Only a successful file read establishes this identity. Local writers invalidate it;
+    /// revision-checked updates always read the file again under their interprocess lock.
+    loaded: Option<(PathBuf, String)>,
 }
 
-impl Default for Investigation {
-    fn default() -> Self {
-        Self {
-            version: INVESTIGATION_VERSION,
-            revision: 0,
-            brief: None,
-            plan: Vec::new(),
-            build_plan: None,
-            hypotheses: Vec::new(),
-            findings: Vec::new(),
-            handoff: None,
-            updated: None,
-        }
-    }
-}
-
-fn investigation_v0_to_v1(document: &mut Value) -> Result<(), String> {
-    if document.is_object() { Ok(()) } else { Err("the investigation is not a JSON object".into()) }
-}
-
-fn state_error(reason: impl std::fmt::Display) -> ToolError {
-    ToolError::new(ErrorCode::GarbledOutput, format!("The investigation state could not be read; it was not changed. {reason}"))
-        .with_remediation("Restore a valid investigation/state.json backup before editing this investigation.")
-}
-
-fn state_too_large() -> ToolError {
-    ToolError::new(ErrorCode::OverLimit, "The investigation state exceeds the 32 MiB limit; it was not changed.")
-        .with_remediation("Keep a backup, then shorten the investigation notes before retrying.")
-}
-
-fn validate_state(investigation: &Investigation) -> Result<(), ToolError> {
-    if investigation.version != INVESTIGATION_VERSION {
-        return Err(ToolError::unsupported(format!(
-            "Investigation version {} is not supported; this build reads version {INVESTIGATION_VERSION}.",
-            investigation.version
-        ))
-        .with_remediation("Update Craft Anything before reading or changing this investigation."));
-    }
-    Ok(())
-}
-
-/// Parse legacy unversioned state in memory. Saving writes the current version; unreadable or
-/// future state is never replaced by an empty investigation on this strict path.
-pub fn read_investigation(bytes: &[u8]) -> Result<Investigation, ToolError> {
-    if bytes.len() > MAX_STATE_BYTES {
-        return Err(state_too_large());
-    }
-    let mut document: Value = serde_json::from_slice(bytes).map_err(state_error)?;
-    let found = match document.get("version") {
-        None | Some(Value::Null) => 0,
-        Some(value) => value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| state_error("The version must be a whole number."))?,
-    };
-    if found > INVESTIGATION_VERSION {
-        return Err(ToolError::unsupported(format!(
-            "This investigation needs a newer Craft Anything (version {found}; this build reads {INVESTIGATION_VERSION})."
-        ))
-        .with_remediation("Update Craft Anything before reading or changing this investigation."));
-    }
-    let reached = crate::versioned::upgrade(&mut document, found, 0, INVESTIGATION_STEPS).map_err(state_error)?;
-    if let Some(object) = document.as_object_mut() {
-        object.insert("version".into(), Value::from(reached));
-    }
-    let investigation: Investigation = serde_json::from_value(document).map_err(state_error)?;
-    validate_state(&investigation)?;
-    Ok(investigation)
-}
-
-/// The schema of the host investigation state. Extension schemas are independent.
-pub fn investigation_schema() -> String {
-    let schema = schemars::generate::SchemaSettings::draft2020_12().into_generator().into_root_schema_for::<Investigation>();
-    serde_json::to_string_pretty(&schema).map(|s| s + "\n").unwrap_or_default()
-}
-
-type Slot = Mutex<Investigation>;
+type Slot = Mutex<CachedInvestigation>;
 
 /// The last loaded state, for clients that cannot read the project while drawing. Writers and
 /// project refreshes update this snapshot; an external writer is picked up by open_project.
 pub fn cached(session: &Session) -> Investigation {
-    session.ext.get::<Slot>().map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).clone()).unwrap_or_default()
+    session.ext.get::<Slot>().map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).value.clone()).unwrap_or_default()
 }
 
 pub(crate) fn cache(session: &mut Session, investigation: Investigation) {
+    let next = CachedInvestigation { value: investigation, loaded: None };
     match session.ext.get::<Slot>() {
-        Some(slot) => *slot.lock().unwrap_or_else(PoisonError::into_inner) = investigation,
-        None => session.ext.insert(Arc::new(Mutex::new(investigation))),
+        Some(slot) => *slot.lock().unwrap_or_else(PoisonError::into_inner) = next,
+        None => session.ext.insert(Arc::new(Mutex::new(next))),
+    }
+}
+
+/// Refresh the display snapshot without reparsing unchanged state. Compare the bytes, not a
+/// timestamp or a revision alone: another writer can preserve either while changing the file.
+pub(crate) fn refresh(session: &mut Session) {
+    let Some(directory) = dir(session) else { return };
+    let bytes = match std::fs::read(directory.join("state.json")) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            cache(session, Investigation::default());
+            return;
+        }
+    };
+    let loaded = (directory, craft_anything_evidence::sha256_hex(&bytes));
+    if let Some(slot) = session.ext.get::<Slot>()
+        && slot.lock().unwrap_or_else(PoisonError::into_inner).loaded.as_ref() == Some(&loaded)
+    {
+        return;
+    }
+    cache(session, serde_json::from_slice(&bytes).unwrap_or_default());
+    if let Some(slot) = session.ext.get::<Slot>() {
+        slot.lock().unwrap_or_else(PoisonError::into_inner).loaded = Some(loaded);
     }
 }
 
@@ -319,72 +261,22 @@ fn dir(session: &Session) -> Option<PathBuf> {
 
 /// The current investigation state (from the project when one is open, else the session).
 pub fn load(session: &Session) -> Investigation {
-    load_strict(session).unwrap_or_default()
-}
-
-/// Use for completion decisions: missing state is a new investigation, while invalid
-/// state is an error. The lenient legacy `load` is only suitable for optional display snapshots.
-pub fn load_strict(session: &Session) -> Result<Investigation, ToolError> {
-    if let Some(project) = &session.project {
-        return load_project_strict(&project.root);
+    if let Some(d) = dir(session) {
+        return std::fs::read(d.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     }
-    let mut investigation = cached(session);
-    validate_state(&investigation)?;
-    crate::extensions::hydrate_session_strict(session, &mut investigation)?;
-    Ok(investigation)
-}
-
-/// Read from a `.cany` project root, not a rebuild workspace root. Call off the UI thread.
-pub fn load_project_strict(project_root: &Path) -> Result<Investigation, ToolError> {
-    let mut investigation = load_directory_strict(&project_root.join("investigation"))?;
-    crate::extensions::hydrate_project_strict(project_root, &mut investigation)?;
-    Ok(investigation)
-}
-
-/// Structurally valid state for inspection and repair. Completion must use `load_strict`, which
-/// additionally resolves recorded evidence; an inspection can show a stale citation to fix it.
-pub fn load_state(session: &Session) -> Result<Investigation, ToolError> {
-    if let Some(project) = &session.project {
-        return load_project_state(&project.root);
-    }
-    let mut investigation = cached(session);
-    crate::extensions::hydrate_session(session, &mut investigation)?;
-    validate_state(&investigation)?;
-    Ok(investigation)
-}
-
-/// Read structurally valid state from a `.cany` root without treating citations as verified.
-/// Use `load_project_strict` before deciding completion. Call off the UI thread.
-pub fn load_project_state(project_root: &Path) -> Result<Investigation, ToolError> {
-    let mut investigation = load_directory_strict(&project_root.join("investigation"))?;
-    crate::extensions::hydrate_project(project_root, &mut investigation)?;
-    Ok(investigation)
-}
-
-fn load_directory_strict(directory: &Path) -> Result<Investigation, ToolError> {
-    let path = directory.join("state.json");
-    match std::fs::File::open(&path) {
-        Ok(file) => {
-            let mut bytes = Vec::new();
-            file.take(MAX_STATE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|error| ToolError::io(path.display(), error))?;
-            read_investigation(&bytes)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Investigation::default()),
-        Err(error) => Err(ToolError::io(path.display(), error)),
-    }
+    cached(session)
 }
 
 struct UpdateLock {
     directory: Option<PathBuf>,
     _file: Option<std::fs::File>,
-    cancel: crate::CancelToken,
 }
 
 impl UpdateLock {
     fn acquire(session: &Session, cancel: &crate::CancelToken, timeout: Duration) -> Result<Self, ToolError> {
         cancel.check()?;
         let directory = dir(session);
-        let Some(path) = directory.as_ref() else { return Ok(Self { directory, _file: None, cancel: cancel.clone() }) };
+        let Some(path) = directory.as_ref() else { return Ok(Self { directory, _file: None }) };
         std::fs::create_dir_all(path).map_err(|error| ToolError::io(path.display(), error))?;
         let lock_path = path.join("update.lock");
         let file = std::fs::OpenOptions::new()
@@ -398,7 +290,7 @@ impl UpdateLock {
         loop {
             cancel.check()?;
             match file.try_lock() {
-                Ok(()) => return Ok(Self { directory, _file: Some(file), cancel: cancel.clone() }),
+                Ok(()) => return Ok(Self { directory, _file: Some(file) }),
                 Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < timeout => std::thread::park_timeout(Duration::from_millis(5)),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     return Err(ToolError::new(ErrorCode::TimedOut, "Another process is updating this investigation.")
@@ -415,8 +307,16 @@ fn lock_update(session: &Session, cancel: &crate::CancelToken) -> Result<UpdateL
 }
 
 fn load_for_update(session: &Session, guard: &UpdateLock) -> Result<Investigation, ToolError> {
-    let Some(directory) = &guard.directory else { return load_state(session) };
-    load_directory_strict(directory)
+    let Some(directory) = &guard.directory else { return Ok(load(session)) };
+    let path = directory.join("state.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+            ToolError::new(ErrorCode::GarbledOutput, "The investigation state could not be read; it was not changed.")
+                .with_remediation("Restore a valid investigation/state.json backup before editing this investigation.")
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Investigation::default()),
+        Err(error) => Err(ToolError::io(path.display(), error)),
+    }
 }
 
 pub(crate) fn save_new_project(session: &mut Session, inv: Investigation) -> Result<Investigation, ToolError> {
@@ -428,7 +328,6 @@ pub(crate) fn save_new_project(session: &mut Session, inv: Investigation) -> Res
                 .with_remediation("Reload the existing investigation instead of replacing it."));
         }
     }
-    crate::extensions::project_created(session)?;
     save(session, inv, &guard)
 }
 
@@ -436,17 +335,11 @@ fn save(session: &mut Session, mut inv: Investigation, guard: &UpdateLock) -> Re
     if guard.directory != dir(session) {
         return Err(ToolError::internal("The investigation changed while its update lock was held."));
     }
-    validate_state(&inv)?;
-    crate::extensions::preserve_before_investigation_write(session, &|| guard.cancel.is_cancelled())?;
-    crate::extensions::hydrate_session(session, &mut inv)?;
     inv.revision = inv.revision.saturating_add(1);
     let (_, date, time) = journal::now_utc();
     inv.updated = Some(format!("{date}T{time}Z"));
     if let Some(d) = dir(session) {
         let text = serde_json::to_vec_pretty(&inv).map_err(|e| ToolError::internal(e.to_string()))?;
-        if text.len() > MAX_STATE_BYTES {
-            return Err(state_too_large());
-        }
         write_atomic(&d.join("state.json"), &text)?;
         for (name, body) in render(&inv) {
             write_atomic(&d.join(name), body.as_bytes())?;
@@ -533,8 +426,7 @@ pub fn render(inv: &Investigation) -> Vec<(&'static str, String)> {
 }
 
 fn out(inv: &Investigation, session: &Session) -> ToolOutput {
-    let mut body = json!({
-        "version": inv.version,
+    ToolOutput::Value(json!({
         "revision": inv.revision,
         "updated": inv.updated,
         "brief": inv.brief,
@@ -543,9 +435,7 @@ fn out(inv: &Investigation, session: &Session) -> ToolOutput {
         "findings": inv.findings,
         "handoff": inv.handoff,
         "stored_in": dir(session).map(|d| d.display().to_string()).unwrap_or_else(|| "session (no project open)".into()),
-    });
-    crate::extensions::append_investigation_view(session, &mut body);
-    ToolOutput::Value(body)
+    }))
 }
 
 fn check_ids(session: &Session, ids: &[String]) -> Result<(), ToolError> {
@@ -568,7 +458,7 @@ fn check_revision(inv: &Investigation, expected: Option<u64>) -> Result<(), Tool
 // ---- tools ----
 
 fn core_investigation_show(ctx: &mut Ctx<'_>, _p: Value) -> Result<ToolOutput, ToolError> {
-    let inv = load_state(ctx.session)?;
+    let inv = load(ctx.session);
     Ok(out(&inv, ctx.session))
 }
 
@@ -870,52 +760,6 @@ mod tests {
         e.call(id, p, CallOptions::new(Caller::Agent)).map(|o| o.to_json())
     }
 
-    use crate::extensions::planning::tests::build_plan;
-
-    #[test]
-    fn legacy_investigation_migrates_and_invalid_or_future_state_never_becomes_empty() {
-        let legacy = br#"{"revision":7,"plan":[{"title":"Keep the old plan","status":"doing"}],"handoff":"Keep going"}"#;
-        let migrated = super::read_investigation(legacy).unwrap();
-        assert_eq!(migrated.version, super::INVESTIGATION_VERSION);
-        assert_eq!(migrated.revision, 7);
-        assert_eq!(migrated.plan[0].title, "Keep the old plan");
-        assert!(migrated.build_plan.is_none());
-        let directory = tempfile::tempdir().unwrap();
-        let project = Project::create(&directory.path().join("project.cany"), "Test", Purpose::Education).unwrap();
-        let root = project.root.clone();
-        let mut session = crate::Session::isolated(&directory.path().join("config"));
-        session.open_project(project).unwrap();
-        let engine = Engine::new(session);
-        let path = root.join("investigation/state.json");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut invalid = json!({"version":1,"revision":7,"build_plan":build_plan("Catalogue")});
-        invalid["build_plan"]["inputs"][0]["phase_ids"] = json!(["missing"]);
-        for bytes in [b"not-json".to_vec(), br#"{"version":999,"revision":7}"#.to_vec(), serde_json::to_vec(&invalid).unwrap()] {
-            std::fs::write(&path, &bytes).unwrap();
-            assert!(super::load_project_strict(&root).is_err());
-            assert!(call(&engine, "core_investigation_show", json!({})).is_err());
-            assert!(call(&engine, "core_build_plan_update", json!({"plan":build_plan("Replacement"),"based_on_revision":7})).is_err());
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        }
-        let mut missing_evidence = json!({"version":1,"revision":7,"build_plan":build_plan("Catalogue")});
-        missing_evidence["build_plan"]["acceptance"][0]["status"] = json!("verified");
-        missing_evidence["build_plan"]["acceptance"][0]["evidence_ids"] = json!([format!("ev_{}", "0".repeat(64))]);
-        std::fs::write(&path, serde_json::to_vec(&missing_evidence).unwrap()).unwrap();
-        assert!(super::load_project_strict(&root).is_err(), "valid-looking citations must also exist");
-        assert!(super::load_project_state(&root).is_ok(), "inspection must retain the plan so its citation can be repaired");
-        let inspection = call(&engine, "core_investigation_show", json!({})).unwrap();
-        assert_eq!(inspection["result"]["revision"], 7);
-        assert!(inspection["result"]["build_plan_verification_issue"].as_str().is_some());
-        call(&engine, "core_build_plan_update", json!({"plan":build_plan("Catalogue"),"based_on_revision":7})).unwrap();
-        assert!(super::load_project_strict(&root).is_ok(), "a revision-aware update can remove an invalid citation without discarding the plan");
-        std::fs::File::create(&path).unwrap().set_len(super::MAX_STATE_BYTES as u64 + 1).unwrap();
-        assert_eq!(super::load_project_strict(&root).unwrap_err().code, craft_anything_evidence::ErrorCode::OverLimit);
-        let extension_path = root.join("extensions/planning/state.json");
-        std::fs::File::create(&extension_path).unwrap().set_len(super::MAX_STATE_BYTES as u64 + 1).unwrap();
-        assert!(call(&engine, "core_build_plan_update", json!({"plan":build_plan("Replacement"),"based_on_revision":8})).is_err());
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), super::MAX_STATE_BYTES as u64 + 1);
-    }
-
     #[test]
     fn finding_edits_refuse_unbacked_corrections_without_changing_memory() {
         let engine = Engine::new(crate::testing::session());
@@ -977,11 +821,7 @@ mod tests {
                 call(&engine, "core_hypothesis_record", json!({"claim":format!("{label}-{index}")})).unwrap();
             }
         } else {
-            let result = if mode == "build_plan" {
-                call(&engine, "core_build_plan_update", json!({"plan":build_plan(&label),"based_on_revision":0}))
-            } else {
-                call(&engine, "core_plan_update", json!({"steps":[{"title":label,"status":"todo"}],"based_on_revision":0}))
-            };
+            let result = call(&engine, "core_plan_update", json!({"steps":[{"title":label,"status":"todo"}],"based_on_revision":0}));
             let outcome = match result {
                 Ok(_) => "ok",
                 Err(error) if error.code == craft_anything_evidence::ErrorCode::StaleRevision => "stale",
@@ -994,7 +834,7 @@ mod tests {
     #[test]
     fn project_writers_serialize_across_processes() {
         let directory = tempfile::tempdir().unwrap();
-        for mode in ["append", "revision", "build_plan"] {
+        for mode in ["append", "revision"] {
             let project = Project::create(&directory.path().join(format!("{mode}.cany")), "Test", Purpose::Education).unwrap();
             let children: Vec<_> = ["first", "second"]
                 .into_iter()
@@ -1016,26 +856,20 @@ mod tests {
             for child in children {
                 child.join().unwrap().unwrap();
             }
-            let state = super::load_project_state(&project.root).unwrap();
+            let state: super::Investigation = serde_json::from_slice(&std::fs::read(project.root.join("investigation/state.json")).unwrap()).unwrap();
             if mode == "append" {
                 assert_eq!(state.revision, 48);
                 assert_eq!(state.hypotheses.len(), 48);
                 assert_eq!(state.hypotheses.iter().map(|hypothesis| &hypothesis.id).collect::<std::collections::HashSet<_>>().len(), 48);
             } else {
-                assert_eq!(state.revision, if mode == "build_plan" { 0 } else { 1 });
+                assert_eq!(state.revision, 1);
                 let mut outcomes: Vec<_> =
                     ["first", "second"].into_iter().map(|label| std::fs::read_to_string(project.root.join(format!("{label}.result"))).unwrap()).collect();
                 outcomes.sort();
                 assert_eq!(outcomes, ["ok", "stale"]);
-                if mode == "build_plan" {
-                    assert!(state.build_plan.is_some());
-                    assert_eq!(crate::extensions::planning::load_project_state(&project.root).unwrap().revision, 1);
-                }
             }
-            if mode != "build_plan" {
-                for (name, body) in super::render(&state) {
-                    assert_eq!(std::fs::read_to_string(project.root.join("investigation").join(name)).unwrap(), body);
-                }
+            for (name, body) in super::render(&state) {
+                assert_eq!(std::fs::read_to_string(project.root.join("investigation").join(name)).unwrap(), body);
             }
         }
     }

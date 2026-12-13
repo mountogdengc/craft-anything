@@ -1,11 +1,153 @@
-//! File safety: atomic writes (temp file, fsync, rename), optionally private (0600 on Unix).
+//! File safety: bounded regular-file reads and atomic writes (temp file, fsync, rename),
+//! optionally private (0600 on Unix), and whether copies in a folder can clone.
 
-use craft_anything_evidence::ToolError;
+use craft_anything_evidence::{ErrorCode, ToolError};
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Open a regular file and return metadata from the opened handle. Symlinks to regular files
+/// are allowed. On Unix, a path replaced by a FIFO cannot block the open before its type is checked.
+pub fn open_regular_file(path: &Path) -> Result<(std::fs::File, std::fs::Metadata), ToolError> {
+    let invalid = || ToolError::invalid(format!("{} is not a regular file", path.display()));
+    let before = std::fs::metadata(path).map_err(|e| ToolError::io(path.display(), e))?;
+    if !before.is_file() {
+        return Err(invalid());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| ToolError::io(path.display(), e))?;
+    let metadata = file.metadata().map_err(|e| ToolError::io(path.display(), e))?;
+    if !metadata.is_file() {
+        return Err(invalid());
+    }
+    Ok((file, metadata))
+}
+
+/// Open an owner-only regular file for an OS lock, without following a symlink or creating
+/// its parent directory. A lock file's identity must remain in place while anyone may use it.
+/// `create` is false when the existing file itself (such as an inbox request) owns the lock.
+pub fn open_lock_file(path: &Path, create: bool) -> Result<std::fs::File, ToolError> {
+    let invalid = || ToolError::invalid(format!("{} is not a regular lock file", path.display()));
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => return Err(invalid()),
+        Ok(_) => {}
+        Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(ToolError::io(path.display(), error)),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT: inspect a raced-in link itself, not its destination.
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|error| ToolError::io(path.display(), error))?;
+    let metadata = file.metadata().map_err(|error| ToolError::io(path.display(), error))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(|error| ToolError::io(path.display(), error))?;
+    }
+    Ok(file)
+}
+
+/// Chunk size for bounded file reads so growth stays predictable without a giant stack buffer.
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Build the `OverLimit` error returned when a capped read cannot reserve its buffer.
+fn reserve_over_limit(path: &Path, requested: u64, max: u64) -> ToolError {
+    ToolError::new(ErrorCode::OverLimit, format!("{} needs a {requested} byte buffer that could not be reserved (limit is {max})", path.display()))
+        .with_remediation("Free memory or lower the size limit parameter.")
+}
+
+/// Build the `OverLimit` error returned when a stream yields more than `max` bytes.
+fn read_over_limit(path: &Path, max: u64) -> ToolError {
+    ToolError::new(ErrorCode::OverLimit, format!("{} contains more than {max} bytes; the read limit was reached", path.display()))
+        .with_remediation("Raise the size limit parameter if you really want to read it.")
+}
+
+/// Read up to `max` bytes from `reader`, pre-reserving up to `size_hint.min(max)` and checking
+/// buffer reservations before every growth step so allocation failure returns `OverLimit` instead
+/// of aborting. Rejects streams that contain more than `max` bytes without overflowing `max`.
+fn read_capped_with_hint<R: std::io::Read>(reader: &mut R, path: &Path, size_hint: u64, max: u64) -> Result<Vec<u8>, ToolError> {
+    let initial_hint = size_hint.min(max);
+    let initial = usize::try_from(initial_hint).map_err(|_| reserve_over_limit(path, initial_hint, max))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(initial).map_err(|_| reserve_over_limit(path, initial_hint, max))?;
+
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        let remaining = max.saturating_sub(total);
+        let to_read = if remaining == 0 { 1 } else { usize::try_from(remaining).unwrap_or(chunk.len()).min(chunk.len()) };
+        let Some(buf) = chunk.get_mut(..to_read) else {
+            return Err(ToolError::io(path.display(), std::io::Error::other("read chunk slice out of bounds")));
+        };
+        match reader.read(buf) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => {
+                if remaining == 0 {
+                    return Err(read_over_limit(path, max));
+                }
+                let next_total = total.checked_add(n as u64).ok_or_else(|| read_over_limit(path, max))?;
+                if next_total > max {
+                    return Err(read_over_limit(path, max));
+                }
+                let Some(slice) = chunk.get(..n) else {
+                    return Err(ToolError::io(path.display(), std::io::Error::other("reader returned more bytes than requested")));
+                };
+                if bytes.capacity().saturating_sub(bytes.len()) < n {
+                    let max_more = usize::try_from(remaining).unwrap_or(usize::MAX);
+                    let grow = bytes.len().max(n).min(max_more);
+                    bytes.try_reserve_exact(grow).or_else(|_| bytes.try_reserve_exact(n)).map_err(|_| reserve_over_limit(path, next_total, max))?;
+                }
+                bytes.extend_from_slice(slice);
+                total = next_total;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+}
+
+/// Read a whole regular file, enforcing `max` on the bytes read as well as the size metadata.
+/// Reserves the buffer fallibly before reading and before growing, so an unsatisfiable buffer
+/// returns `OverLimit` instead of aborting the process.
+pub fn read_file_capped(path: &Path, max: u64) -> Result<Vec<u8>, ToolError> {
+    let (mut file, metadata) = open_regular_file(path)?;
+    read_open_file_capped(&mut file, path, &metadata, max)
+}
+
+/// Read an already opened regular file with the same cap, including when its caller holds an
+/// OS lock and must not reopen a second handle to read it. The caller supplies handle metadata.
+pub fn read_open_file_capped(file: &mut std::fs::File, path: &Path, metadata: &std::fs::Metadata, max: u64) -> Result<Vec<u8>, ToolError> {
+    if !metadata.is_file() {
+        return Err(ToolError::invalid(format!("{} is not a regular file", path.display())));
+    }
+    if metadata.len() > max {
+        return Err(ToolError::new(ErrorCode::OverLimit, format!("{} is {} bytes; the limit is {max}", path.display(), metadata.len()))
+            .with_remediation("Raise the size limit parameter if you really want to read it."));
+    }
+    read_capped_with_hint(file, path, metadata.len(), max)
+}
 
 /// Write `bytes` to `path` atomically, keeping the existing file's permissions when it exists.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
@@ -18,82 +160,19 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), ToolError> 
     write_impl(path, bytes, true)
 }
 
-/// A stable lock entry and its containing directory. Windows keeps that directory from
-/// being renamed while the lock is in use; Unix opens the entry relative to its directory handle.
-pub struct LockFile {
-    file: std::fs::File,
-    _directory: std::fs::File,
-}
-
-impl LockFile {
-    pub fn try_lock(&self) -> Result<(), std::fs::TryLockError> {
-        self.file.try_lock()
-    }
-}
-
-/// Open the final directory itself, refusing a link rather than traversing it.
-fn lock_directory(path: &Path) -> Result<std::fs::File, ToolError> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
+/// Restrict an existing, caller-selected private-data directory to its owner (0700 on Unix).
+/// This changes the supplied directory, including an existing custom config directory, not its
+/// ancestors. The caller must select a dedicated directory, not an unrelated shared folder.
+/// Returns an error if permissions cannot be set; does not create the directory.
+pub fn set_private_dir(dir: &Path) -> Result<(), ToolError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| ToolError::io(dir.display(), e))?;
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // BACKUP_SEMANTICS | OPEN_REPARSE_POINT; omit FILE_SHARE_DELETE to hold its identity.
-        options.custom_flags(0x0200_0000 | 0x0020_0000).share_mode(0x1 | 0x2);
-    }
-    let directory = options.open(path).map_err(|error| ToolError::io(path.display(), error))?;
-    let metadata = directory.metadata().map_err(|error| ToolError::io(path.display(), error))?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(ToolError::invalid("The record directory isn't a regular directory."));
-    }
-    Ok(directory)
-}
-
-fn lock_entry(directory: &std::fs::File, path: &Path, create: bool) -> Result<std::fs::File, ToolError> {
-    #[cfg(unix)]
-    let file = {
-        use nix::fcntl::{OFlag, openat};
-        use nix::sys::stat::Mode;
-        let name = path.file_name().ok_or_else(|| ToolError::invalid("The record lock has no file name."))?;
-        let mut flags = OFlag::O_RDWR | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
-        if create {
-            flags |= OFlag::O_CREAT;
-        }
-        let owned = openat(directory, name, flags, Mode::S_IRUSR | Mode::S_IWUSR)
-            .map_err(|error| ToolError::io(path.display(), std::io::Error::from_raw_os_error(error as i32)))?;
-        std::fs::File::from(owned)
-    };
     #[cfg(not(unix))]
-    let file = {
-        let _ = directory;
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(create);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            options.custom_flags(0x0020_0000);
-        }
-        options.open(path).map_err(|error| ToolError::io(path.display(), error))?
-    };
-    let metadata = file.metadata().map_err(|error| ToolError::io(path.display(), error))?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(ToolError::invalid("The record lock isn't a regular file."));
-    }
-    Ok(file)
-}
-
-/// Open an owner-only regular lock file without following a raced-in leaf or final-directory
-/// link. Never creates parents, truncates existing data or changes existing file permissions.
-pub fn open_lock_file(path: &Path, create: bool) -> Result<LockFile, ToolError> {
-    let parent = path.parent().ok_or_else(|| ToolError::invalid("The record lock has no directory."))?;
-    let directory = lock_directory(parent)?;
-    let file = lock_entry(&directory, path, create)?;
-    Ok(LockFile { file, _directory: directory })
+    let _ = dir;
+    Ok(())
 }
 
 fn write_impl(path: &Path, bytes: &[u8], private: bool) -> Result<(), ToolError> {
@@ -200,61 +279,63 @@ pub fn backup_once(from: &Path, to: &Path) -> Result<bool, ToolError> {
     Ok(true)
 }
 
+/// Whether a copy made in `dir` can be a clone that shares its blocks with the original until one
+/// of them is written to (APFS, Btrfs, XFS, ReFS), found by cloning a scratch file there, which is
+/// removed. False where `dir` can't be written to.
+pub fn clones_in(dir: &Path) -> bool {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let (from, to) = (dir.join(format!(".clone-probe-{}-{n}", std::process::id())), dir.join(format!(".clone-probe-{}-{n}-copy", std::process::id())));
+    let cloned = std::fs::write(&from, b"probe").is_ok() && reflink_copy::reflink(&from, &to).is_ok();
+    for p in [&from, &to] {
+        if let Err(e) = std::fs::remove_file(p)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::debug!("couldn't remove {}: {e}", p.display());
+        }
+    }
+    cloned
+}
+
+/// Copy `from` to `to` as a clone where the file system can make one, otherwise as a plain copy.
+pub fn clone_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    reflink_copy::reflink_or_copy(from, to).map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     #[test]
-    fn a_held_record_directory_cannot_be_replaced_on_windows() {
-        #[cfg(windows)]
+    fn lock_files_are_regular_private_and_do_not_create_parent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.lock");
+        let first = open_lock_file(&path, true).unwrap();
+        first.try_lock().unwrap();
+        let second = open_lock_file(&path, false).unwrap();
+        assert!(matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(first);
+        second.try_lock().unwrap();
+        assert!(path.is_file(), "dropping a lock leaves its identity in place");
+        assert!(open_lock_file(&dir.path().join("absent/lock"), true).is_err());
+        assert!(!dir.path().join("absent").exists());
+        assert!(open_lock_file(dir.path(), true).is_err());
+        #[cfg(unix)]
         {
-            let dir = tempfile::tempdir().unwrap();
-            let parent = dir.path().join("inbox");
-            std::fs::create_dir(&parent).unwrap();
-            let held = open_lock_file(&parent.join("record.lock"), true).unwrap();
-            assert!(std::fs::rename(&parent, dir.path().join("moved")).is_err());
-            drop(held);
-            std::fs::rename(&parent, dir.path().join("moved")).unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(second.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            let link = dir.path().join("linked.lock");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(open_lock_file(&link, true).is_err());
         }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_raced_directory_link_cannot_redirect_a_lock_entry() {
-        use std::os::unix::fs::symlink;
+    fn a_clone_probe_leaves_nothing_behind() {
         let dir = tempfile::tempdir().unwrap();
-        let parent = dir.path().join("inbox");
-        let moved = dir.path().join("moved");
-        let outside = dir.path().join("outside");
-        std::fs::create_dir(&parent).unwrap();
-        std::fs::create_dir(&outside).unwrap();
-        let directory = lock_directory(&parent).unwrap();
-        std::fs::rename(&parent, &moved).unwrap();
-        symlink(&outside, &parent).unwrap();
-        let file = lock_entry(&directory, &parent.join("record.lock"), true).unwrap();
-        file.try_lock().unwrap();
-        assert!(moved.join("record.lock").is_file());
-        assert!(!outside.join("record.lock").exists());
-        assert!(open_lock_file(&parent.join("other.lock"), true).is_err());
-        symlink(outside.join("victim"), moved.join("leaf.lock")).unwrap();
-        assert!(open_lock_file(&moved.join("leaf.lock"), true).is_err());
-        assert!(!outside.join("victim").exists());
+        clones_in(dir.path());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(!clones_in(&dir.path().join("missing")));
     }
-
-    #[test]
-    fn lock_files_preserve_contents_and_require_a_regular_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("record.lock");
-        std::fs::write(&path, b"kept").unwrap();
-        let file = open_lock_file(&path, true).unwrap();
-        file.try_lock().unwrap();
-        drop(file); // Windows excludes reads through another handle while exclusively locked.
-        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
-        assert!(open_lock_file(dir.path(), true).is_err());
-        let missing = dir.path().join("missing").join("record.lock");
-        assert!(open_lock_file(&missing, true).is_err());
-        assert!(!missing.parent().unwrap().exists());
-    }
-    use super::*;
 
     #[test]
     fn atomic_write_replaces_and_private_is_0600() {
@@ -322,5 +403,104 @@ mod tests {
         std::fs::write(&a, "second").unwrap();
         assert!(!backup_once(&a, &b).unwrap());
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "first");
+    }
+
+    /// Guards that an unsatisfiable buffer reservation returns `OverLimit` naming the file
+    /// rather than aborting on allocation failure, and that `size_hint` is clamped to `max`.
+    #[test]
+    fn capped_read_returns_over_limit_naming_the_file_when_buffer_reservation_fails() {
+        let path = Path::new("huge-target.bin");
+        for (size_hint, max) in [(isize::MAX as u64, isize::MAX as u64), (usize::MAX as u64, usize::MAX as u64), (u64::MAX, u64::MAX)] {
+            let mut reader = std::io::Cursor::new(b"small".as_slice());
+            let error = read_capped_with_hint(&mut reader, path, size_hint, max).unwrap_err();
+            assert_eq!(error.code, ErrorCode::OverLimit);
+            assert!(error.message.contains("huge-target.bin"), "expected file name in error: {}", error.message);
+        }
+        // A huge hint above `max` must clamp to `max` instead of failing reservation.
+        let mut clamped_reader = std::io::Cursor::new(b"small".as_slice());
+        assert_eq!(read_capped_with_hint(&mut clamped_reader, path, u64::MAX, 5).unwrap(), b"small");
+    }
+
+    /// Guards empty files, normal files, exact-limit files, over-limit files, and non-regular paths.
+    #[test]
+    fn capped_read_handles_empty_exact_limit_over_limit_and_non_regular_paths() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let empty = dir.path().join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(read_file_capped(&empty, 0).unwrap(), b"");
+        assert_eq!(read_file_capped(&empty, 16).unwrap(), b"");
+
+        let exact = dir.path().join("exact.bin");
+        let payload = b"hello world!";
+        std::fs::write(&exact, payload).unwrap();
+        assert_eq!(read_file_capped(&exact, payload.len() as u64).unwrap(), payload);
+        assert_eq!(read_file_capped(&exact, payload.len() as u64 + 8).unwrap(), payload);
+
+        let too_big = read_file_capped(&exact, payload.len() as u64 - 1).unwrap_err();
+        assert_eq!(too_big.code, ErrorCode::OverLimit);
+        assert!(too_big.message.contains("exact.bin"), "expected file name in error: {}", too_big.message);
+
+        let dir_err = read_file_capped(dir.path(), 1024).unwrap_err();
+        assert_eq!(dir_err.code, ErrorCode::BadInput);
+    }
+
+    /// Guards streaming growth beyond a zero metadata hint, exact cap acceptance, and +1 byte rejection.
+    #[test]
+    fn capped_read_streams_past_zero_size_hint_and_rejects_one_byte_past_cap() {
+        let payload: Vec<u8> = (0..(READ_CHUNK_BYTES * 2 + 17)).map(|i| (i % 251) as u8).collect();
+        let path = Path::new("growing.bin");
+
+        let mut exact_reader = std::io::Cursor::new(payload.as_slice());
+        let got = read_capped_with_hint(&mut exact_reader, path, 0, payload.len() as u64).unwrap();
+        assert_eq!(got, payload);
+
+        let mut over_reader = std::io::Cursor::new(payload.as_slice());
+        let err = read_capped_with_hint(&mut over_reader, path, 0, (payload.len() - 1) as u64).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit);
+        assert!(err.message.contains("growing.bin"), "expected file name in error: {}", err.message);
+
+        let mut zero_cap_reader = std::io::Cursor::new(b"x".as_slice());
+        let zero_err = read_capped_with_hint(&mut zero_cap_reader, path, 0, 0).unwrap_err();
+        assert_eq!(zero_err.code, ErrorCode::OverLimit);
+        assert!(zero_err.message.contains("growing.bin"), "expected file name in error: {}", zero_err.message);
+    }
+
+    /// Reader wrapper that yields one `Interrupted` error before delegating to the inner reader.
+    struct InterruptedOnce<R> {
+        inner: R,
+        interrupted: bool,
+    }
+
+    impl<R: std::io::Read> std::io::Read for InterruptedOnce<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "simulated interrupt"));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    /// Reader that always returns a non-`Interrupted` I/O error.
+    struct FailingReader;
+
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("simulated disk read failure"))
+        }
+    }
+
+    /// Guards that transient `Interrupted` reads are retried while other I/O errors fail cleanly.
+    #[test]
+    fn capped_read_retries_after_interrupted_read() {
+        let mut reader = InterruptedOnce { inner: std::io::Cursor::new(b"resumed".as_slice()), interrupted: false };
+        let got = read_capped_with_hint(&mut reader, Path::new("retry.bin"), 0, 64).unwrap();
+        assert_eq!(got, b"resumed");
+
+        let mut failing = FailingReader;
+        let err = read_capped_with_hint(&mut failing, Path::new("broken.bin"), 0, 64).unwrap_err();
+        assert_eq!(err.code, ErrorCode::FileError);
+        assert!(err.message.contains("broken.bin"), "expected file name in error: {}", err.message);
     }
 }

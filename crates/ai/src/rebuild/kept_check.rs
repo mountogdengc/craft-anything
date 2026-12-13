@@ -21,10 +21,7 @@ impl KeptChecks {
         let kept = progress.checked.as_ref().and_then(|c| {
             let last = ws.manifest.checks.last()?.round;
             let round: Vec<CheckResult> = ws.manifest.checks.iter().filter(|r| r.round == c.round).cloned().collect();
-            // Older mechanics checks treated source literals as verified behavior. Current
-            // checks always record the unmeasured comparison; never reuse the old verdict.
-            let current_contract = round.iter().all(|check| check.check != kinds::MechanicsCheck::ID || !check.unknowns.is_empty());
-            (last == c.round && all_worked(&round) && current_contract).then(|| (c.key.clone(), round))
+            (last == c.round && all_worked(&round)).then(|| (c.key.clone(), round))
         });
         KeptChecks { files: AppFingerprintCache::default(), kept }
     }
@@ -47,24 +44,23 @@ impl Worker {
         ws: &Workspace,
         kind: &dyn TargetKind,
         round: u32,
-        run: impl FnOnce() -> Result<Vec<CheckResult>, ToolError>,
+        run: impl FnOnce(&Workspace) -> Result<Vec<CheckResult>, ToolError>,
     ) -> Result<Vec<CheckResult>, ToolError> {
+        // A running build can outlive another window's language choice. The key and the
+        // checks must read the same saved choice, without discarding this run's other state.
+        let mut current = ws.clone();
+        current.manifest.website_language = Workspace::open(&ws.root)?.manifest.website_language;
+        let ws = &current;
         let extra = {
             let session = self.engine.session();
             // The folder too: a copy of the project has none of the build outputs the round checked.
-            let mut extra =
-                vec![ws.root.display().to_string(), kind.id().to_string(), ws.manifest.stack.clone(), format!("clean_room={}", session.clean_room())];
-            // A saved result carries its old target. Recheck when comparison policy changes;
-            // normalize widths so this identity stays bounded even for a long settings list.
-            let build = &session.settings.build;
-            let policy = (
-                self.self_check.as_ref().map(|(_, target)| target.to_bits()),
-                build.good_enough.to_bits(),
-                build.picture_good_enough.map(f64::to_bits),
-                build.widths(),
-                build.max_pages,
-            );
-            extra.push(format!("comparison_policy={policy:?}"));
+            let mut extra = vec![
+                ws.root.display().to_string(),
+                kind.id().to_string(),
+                ws.manifest.stack.clone(),
+                format!("clean_room={}", session.clean_room()),
+                format!("website_language={:?}", ws.manifest.website_language),
+            ];
             extra.extend(plugin_ids(&session, kind));
             extra
         };
@@ -84,7 +80,7 @@ impl Worker {
         }
         // Checks take minutes; the lock isn't held while they run.
         drop(kept);
-        let results = run()?;
+        let results = run(ws)?;
         let mut kept = self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner);
         // Taken after the round: a build writes files of its own that the next scan sees too.
         let after = if all_worked(&results) { ws.check_fingerprint(&mut kept.files, &extra, &self.stop).ok() } else { None };

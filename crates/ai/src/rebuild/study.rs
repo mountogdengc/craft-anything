@@ -9,6 +9,12 @@ pub(super) fn is_electron_runtime(program: &Path) -> bool {
     program.parent().is_some_and(|dir| dir.join("resources/app.asar").is_file())
 }
 
+/// Whether runtime study may start the program: only one this computer can start. A Windows `.exe`
+/// found in a game's folder on Linux or macOS is studied ([`studies_as_program`]), never started.
+pub(super) fn may_start(program: &Path) -> bool {
+    program.is_file() && is_program(program)
+}
+
 /// The program a later run reopens for its builder: the one the study looked at, in Deep mode on a
 /// local target, when it is still there. None otherwise (Clean room never opens the original).
 pub(super) fn program_to_reopen(target: &TargetRef, kind: &dyn TargetKind, deep: bool) -> Option<PathBuf> {
@@ -28,73 +34,6 @@ pub(super) fn tools_run_remotely(over_ssh: bool, api_loop: bool) -> bool {
 }
 
 impl Worker {
-    /// Follow-ups must recover a study skipped by an older run or disabled setting before
-    /// asking a builder to recreate the target. This runs in the host, through its own tools.
-    pub(super) fn ensure_native_observation(&mut self, ws: &mut Workspace, kind: &dyn TargetKind) -> Result<(), ToolError> {
-        self.stop.check()?;
-        let TargetRef::Local { path } = ws.manifest.target.clone() else { return Ok(()) };
-        if !kinds::runs::captured(ws).is_empty() {
-            return Ok(());
-        }
-        let (deep, runtime) = {
-            let session = self.engine.session();
-            (!session.clean_room(), session.settings.runtime_study)
-        };
-        // Only Deep mode may inspect a folder or executable header. Static package evidence can
-        // support implementation; the final comparison gate still decides readiness.
-        let program = if deep { locate(&path, kind.studies_folder()).0 } else { path };
-        if deep && !is_program(&program) {
-            return Ok(());
-        }
-        if deep && kinds::runs::is_console(&program) {
-            if runtime {
-                std::fs::create_dir_all(ws.capture_dir()).map_err(|e| ToolError::io(ws.capture_dir().display(), e))?;
-                if let Some(notes) = self.capture_runs(&program, &ws.capture_dir())? {
-                    self.append_observation_notes(ws, &notes)?;
-                }
-            }
-            // Console output has its own comparison path; it does not require a GUI picture.
-            return Ok(());
-        }
-        let tree = captured_ui(&ws.capture_dir());
-        let knows_window_state = tree
-            .as_ref()
-            .and_then(|t| t.get("nodes"))
-            .and_then(Value::as_array)
-            .is_some_and(|nodes| nodes.iter().any(|n| n.get("modal").is_some_and(Value::is_boolean)));
-        if runtime
-            && is_program(&program)
-            && (!readable_picture(&ws.capture_dir().join("window.png")) || has_blocking_dialog(&ws.capture_dir()) || (cfg!(windows) && !knows_window_state))
-        {
-            std::fs::create_dir_all(ws.capture_dir()).map_err(|e| ToolError::io(ws.capture_dir().display(), e))?;
-            let notes = self.picture_window(ws, &program, &ws.capture_dir())?;
-            // Preserve the earlier static study, if any, and tell a resumed builder about the
-            // new capture explicitly in its next prompt.
-            self.append_observation_notes(ws, &notes)?;
-        }
-        if ws.references().iter().any(|p| readable_picture(p)) {
-            return Ok(());
-        }
-        if has_blocking_dialog(&ws.capture_dir()) {
-            return Err(blocking_dialog_error());
-        }
-        if readable_picture(&ws.capture_dir().join("window.png")) || ws.references().iter().any(|p| readable_picture(p)) {
-            return Ok(());
-        }
-        Err(ToolError::new(
-            ErrorCode::NotFound,
-            "The original has not been observed. There is no usable window capture or reference picture to recreate it from.",
-        )
-        .with_remediation("Enable Run to study and choose the original executable, then try again, or add screenshots of the original."))
-    }
-
-    fn append_observation_notes(&self, ws: &Workspace, notes: &str) -> Result<(), ToolError> {
-        let file = ws.capture_dir().join("README.md");
-        let mut previous = std::fs::read_to_string(&file).unwrap_or_default();
-        previous.push_str(notes);
-        craft_anything_engine::project::write_atomic(&file, previous.as_bytes())
-    }
-
     /// A run after the first skips the study, so its session has nothing open and the builder's
     /// first `native_*` calls said "Nothing is open yet" (#1421). Open what the study looked at, so
     /// the builder's tool server gets it. A failure only says why: the builder can still open it.
@@ -178,7 +117,7 @@ impl Worker {
                     )?;
                     notes.push_str(&format!("\n## Ghidra\n\nNo program was found in {}, so Ghidra couldn't be used.\n", path.display()));
                 }
-                if let Some(done) = self.prepare_ghidra(&program) {
+                if let Some(done) = self.prepare_ghidra(&program, &ws.root) {
                     // Deep mode always waits for Ghidra: the builder then decompiles with it straight away.
                     let started = std::time::Instant::now();
                     // One line: the app's progress card shows how long it has been going.
@@ -225,7 +164,7 @@ impl Worker {
                 std::fs::create_dir_all(&capture).map_err(|e| ToolError::io(capture.display(), e))?;
                 let runtime = self.engine.session().settings.runtime_study;
                 let mut console = false;
-                if runtime && program.is_file() && kinds::runs::is_console(&program) {
+                if runtime && may_start(&program) && kinds::runs::is_console(&program) {
                     // A console program draws no window: run it with each input instead.
                     self.step(ws, Step::Study, Status::Inspecting, "Running it with a few inputs to see what it prints…")?;
                     if let Some(section) = self.capture_runs(&program, &capture)? {
@@ -233,7 +172,7 @@ impl Worker {
                         console = true;
                     }
                 }
-                if !console && runtime && program.is_file() && is_program(&program) {
+                if !console && runtime && may_start(&program) {
                     notes.push_str(&self.picture_window(ws, &program, &capture)?);
                 }
                 craft_anything_engine::project::write_atomic(&capture.join("README.md"), notes.as_bytes())?;
@@ -268,6 +207,30 @@ impl Worker {
                 Err(e) => format!("{tool} didn't work: {}\n", e.message),
             });
         }
+        // A recording of the start page's traffic, with the answers it gave, so a rebuilt front end
+        // can be given a stand-in backend (#1838). The run already watches it; this keeps the bodies
+        // within their own cap, with declared secrets and credential headers redacted as
+        // everywhere else. Request bodies are kept too, so two operations sent to one endpoint (a
+        // GraphQL POST, say) can be told apart when the stand-in answers them. A failure is said in
+        // the notes, not fatal to the study.
+        match self.call("web_walkthrough_record", recording_params(url)) {
+            Ok(ToolOutput::Evidence(evidence)) => {
+                let requests = evidence.result.pointer("/network/requests").and_then(Value::as_array).cloned().unwrap_or_default();
+                let file = ws.capture_dir().join(RECORDING);
+                match craft_anything_engine::tools::browser_tools::write_recording(&requests, &file) {
+                    Ok(()) => notes.push_str(&format!(
+                        "\n## A recording of its traffic\n\ncapture/{RECORDING} holds {} request(s) and the answers the site gave while we watched: a stand-in backend built from it (web_standin_build) answers your front end the way the original did.\n",
+                        requests.len()
+                    )),
+                    Err(e) => notes.push_str(&format!("\n## A recording of its traffic\n\nWriting it didn't work: {}\n", e.message)),
+                }
+            }
+            Ok(_) => notes.push_str(&format!("\n## A recording of its traffic\n\nNothing was recorded, so there's no recording in capture/{RECORDING}.\n")),
+            Err(e) => notes.push_str(&format!(
+                "\n## A recording of its traffic\n\nRecording it didn't work ({}), so there's no recording in capture/{RECORDING}.\n",
+                e.message
+            )),
+        }
         craft_anything_engine::project::write_atomic(&ws.capture_dir().join(HOW_IT_WORKS), notes.as_bytes())
     }
 
@@ -283,7 +246,7 @@ impl Worker {
             path.display()
         );
         let runtime = self.engine.session().settings.runtime_study;
-        if runtime && path.is_file() && is_program(path) {
+        if runtime && may_start(path) {
             notes.push_str(&self.picture_window(ws, path, &capture)?);
         }
         craft_anything_engine::project::write_atomic(&capture.join("README.md"), notes.as_bytes())
@@ -292,65 +255,20 @@ impl Worker {
     /// Runtime study (Settings): start the program once and picture its window into capture/, for
     /// the notes.
     fn picture_window(&mut self, ws: &mut Workspace, program: &Path, capture: &Path) -> Result<String, ToolError> {
-        match self.capture_window(ws, program, capture) {
-            Ok(notes) => Ok(notes),
-            Err(e) if e.code == ErrorCode::Cancelled => Err(e),
-            Err(e) if ws.references().iter().any(|p| readable_picture(p)) => {
-                self.stop.check()?;
-                // A partial capture or startup dialog must not masquerade as the working app.
-                for file in [capture.join("window.png"), capture.join("ui-tree.json")] {
-                    match std::fs::remove_file(&file) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(ToolError::io(file.display(), e)),
-                    }
-                }
-                Ok(format!(
-                    "\n## Runtime observation unavailable\n\n{} Continue from the supplied reference pictures in reference/. Runtime behavior has not been observed; record the missing workflows as unknowns.\n",
-                    e.message
-                ))
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    fn capture_window(&mut self, ws: &mut Workspace, program: &Path, capture: &Path) -> Result<String, ToolError> {
-        self.step(ws, Step::Study, Status::Inspecting, "Observing the original's window…")?;
+        self.step(ws, Step::Study, Status::Inspecting, "Starting it for a moment to picture its window…")?;
         let shot = capture.join("window.png");
         let tree = capture.join("ui-tree.json");
-        for file in [&shot, &tree] {
-            match std::fs::remove_file(file) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(ToolError::io(file.display(), e)),
-            }
-        }
-        let params = json!({"program": program.display().to_string(), "reuse_running": cfg!(windows), "wait_secs": 15, "output": shot.display().to_string(), "ui_tree": tree.display().to_string()});
-        let picture = "capture/window.png records the original's visible window. Open it with the Read tool and study its layout, colours and proportions.\n";
+        let params =
+            json!({"program": program.display().to_string(), "wait_secs": 15, "output": shot.display().to_string(), "ui_tree": tree.display().to_string()});
+        let picture = "capture/window.png is a picture of its window 15 seconds after it started: match its layout, colours and proportions.\n";
         let mut notes = String::from("\n## How it looks running\n\n");
-        self.call("native_window_capture", params).map_err(|e| {
-            if e.code == ErrorCode::Cancelled {
-                e
-            } else {
-                ToolError::new(e.code, format!("Could not observe the original: {}", e.message))
-                    .with_remediation("Check that the original opens on this computer, then try again. You can also add screenshots of its working interface.")
-            }
-        })?;
-        if !readable_picture(&shot) {
-            return Err(ToolError::new(ErrorCode::GarbledOutput, "The original's window capture is missing, unreadable or blank.")
-                .with_remediation("Open the original and check that it draws its interface, then try again or add screenshots."));
-        }
-        if has_blocking_dialog(capture) {
-            return Err(blocking_dialog_error());
-        }
-        notes.push_str(&if tree.is_file() {
-            format!(
+        notes.push_str(&match self.call("native_window_capture", params) {
+            Ok(_) if tree.is_file() => format!(
                 "{picture}capture/ui-tree.json lists the controls in its windows at that moment, in order (role, title, identifier, value, position and size in pixels): use it for the names, order and placement of its menus, buttons and fields.\n"
-            )
-        } else {
-            picture.to_string()
+            ),
+            Ok(_) => picture.to_string(),
+            Err(e) => format!("Starting it for a picture didn't work ({}), so there's no picture of it running.\n", e.message),
         });
-        notes.push_str("This captures one visible state. Check whether a startup, license or login dialog obscures the working interface. Record missing workflows as unknowns; one picture does not establish matching behavior.\n");
         Ok(notes)
     }
 
@@ -407,9 +325,11 @@ impl Worker {
     /// Deep mode with Ghidra installed: run Ghidra's one-time analysis of `program` on its own
     /// thread; the receiver gets its result. The builder's tools share the analysis (waiting for it
     /// rather than starting another), and it carries on if the person pauses, so nothing is lost.
-    pub(super) fn prepare_ghidra(&self, program: &Path) -> Option<Receiver<Result<(), String>>> {
+    /// It stops once `project` is deleted or the person stops it, and isn't started for a project
+    /// it was stopped for until a new request (#948).
+    pub(super) fn prepare_ghidra(&self, program: &Path, project: &Path) -> Option<Receiver<Result<(), String>>> {
         // A folder (nothing in it recognised as the program) isn't something Ghidra can open.
-        if !program.is_file() || is_electron_runtime(program) {
+        if !program.is_file() || is_electron_runtime(program) || craft_anything_engine::tools::deep::stopped(project) {
             return None;
         }
         let settings = {
@@ -420,6 +340,7 @@ impl Worker {
             s.settings.clone()
         };
         let program = program.to_path_buf();
+        let project = project.to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         let (feed, events, wake) = (self.feed.clone(), self.tx.clone(), self.wake.clone());
         std::thread::Builder::new()
@@ -436,7 +357,7 @@ impl Worker {
                             emit_event(&feed, &events, &wake, RunEvent::Step { step: Step::Study, text: m.to_string() });
                         }
                     };
-                    craft_anything_engine::tools::deep::prepare(&settings, &bytes, &sha, &said)
+                    craft_anything_engine::tools::deep::prepare(&settings, &bytes, &sha, &project, &said)
                 });
                 if let Err(e) = &result {
                     log::warn!("Ghidra's analysis of {} failed: {e}", program.display());
@@ -448,43 +369,22 @@ impl Worker {
     }
 }
 
-pub(super) fn has_blocking_dialog(capture: &Path) -> bool {
-    captured_ui(capture)
-        .as_ref()
-        .and_then(|t| t.get("nodes"))
-        .and_then(Value::as_array)
-        .is_some_and(|nodes| nodes.iter().any(|node| node.get("modal").and_then(Value::as_bool) == Some(true)))
-}
-
-fn captured_ui(capture: &Path) -> Option<Value> {
-    use std::io::Read;
-    std::fs::File::open(capture.join("ui-tree.json")).ok().and_then(|file| serde_json::from_reader(file.take(16 * 1024 * 1024)).ok())
-}
-
-fn blocking_dialog_error() -> ToolError {
-    ToolError::new(ErrorCode::NotFound, "A modal dialog is blocking observation of the original's working interface.").with_remediation(
-        "Open the original, dismiss its startup dialog and leave the editor open, then try again. On Windows, Run to study reuses that open editor.",
-    )
-}
-
-/// Bound reads of user-supplied evidence and reject an empty or corrupt image as observation.
-pub(super) fn readable_picture(path: &Path) -> bool {
-    use std::io::Read;
-    const MAX_BYTES: u64 = 32 * 1024 * 1024;
-    let read = || -> Option<Vec<u8>> {
-        let file = std::fs::File::open(path).ok()?;
-        if file.metadata().ok()?.len() > MAX_BYTES {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
-        (bytes.len() as u64 <= MAX_BYTES).then_some(bytes)
-    };
-    read().and_then(|bytes| craft_anything_engine::tools::web_common::decode_picture(&bytes).ok()).is_some_and(|img| !kinds::screenshot::is_blank(&img))
-}
-
 /// Deep mode's notes on how a website works, in capture/.
 pub(super) const HOW_IT_WORKS: &str = "how-it-works.md";
+/// The start page's traffic as a HAR recording, so `web_standin_build` can replay its answers.
+pub(super) const RECORDING: &str = "original.har";
+
+/// The walkthrough that records a website's start page, exactly as `web_walkthrough_record` takes
+/// it: one `goto` step (the actions are told apart by their `kind`, not by an object around them),
+/// and the bodies a stand-in answers from. Kept here so a test can read it as `WalkthroughParams`.
+pub(super) fn recording_params(url: &str) -> serde_json::Value {
+    json!({
+        "actions": [{"kind": "goto", "url": url, "wait_ms": 10_000}],
+        "capture_network": true,
+        "keep_bodies": {"response_body": true, "request_body": true},
+        "timeout_secs": 120,
+    })
+}
 
 /// The rendered HTML a Deep website capture keeps; a Clean room capture records only what a
 /// visitor sees.

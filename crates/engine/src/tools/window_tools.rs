@@ -21,6 +21,8 @@ const MAX_INLINE: usize = 8 * 1024 * 1024;
 const LATE_WINDOW: Duration = Duration::from_secs(10);
 /// Pause between those looks.
 const LOOK_AGAIN: Duration = Duration::from_millis(250);
+/// How long the program gets to quit when asked before it's killed.
+const CLOSE_GRACE: Duration = Duration::from_secs(3);
 /// Most UI elements saved to `ui_tree`.
 const UI_TREE_NODES: usize = 1000;
 
@@ -28,7 +30,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: "native_window_capture",
         title: "Picture a program's window",
-        summary: "Start a program, wait for its window, take a picture and close it (Windows and macOS). On Windows, reuse_running captures the one open process with the exact executable path and leaves it open; if none is open, starts one normally. Returns the observed pid. Optionally save the PNG to output and the UI tree to ui_tree. Execution still needs consent.",
+        summary: "Start a program (an app or a game), wait for its window, take a picture of it and close the program (Windows, macOS, and Linux with an X display). Optionally save the PNG to `output`, and the UI tree of its windows (as runtime_ui_read reads it; Windows and macOS) to `ui_tree` as JSON. It runs the program, so it needs consent.",
         beginner: "Opens a program for a few seconds and takes a picture of its window.",
         toolset: Toolset::Runtime,
         effects: Effects::LAUNCHES_PROCESS.union(Effects::EXECUTES_FOREIGN_CODE).union(Effects::WRITES_FILESYSTEM).union(Effects::MUTATES_SESSION),
@@ -43,10 +45,6 @@ pub fn specs() -> Vec<ToolSpec> {
 pub struct CaptureParams {
     /// The program to start (an absolute path).
     pub program: PathBuf,
-    /// On Windows, use a single already-open process with this exact executable path when
-    /// available. It is left running; only a process started by this call is closed.
-    #[serde(default)]
-    pub reuse_running: bool,
     /// Arguments for it.
     #[serde(default)]
     pub args: Vec<String>,
@@ -80,13 +78,6 @@ fn native_window_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     if p.working_directory.as_ref().is_some_and(|d| !d.is_absolute() || !d.is_dir()) {
         return Err(ToolError::invalid("working_directory must be an existing absolute directory"));
     }
-    if p.output.as_ref().is_some_and(|t| !t.is_absolute()) {
-        return Err(ToolError::invalid("output must be an absolute path"));
-    }
-    if p.reuse_running && !p.args.is_empty() {
-        return Err(ToolError::invalid("reuse_running cannot apply arguments to an already-open program.")
-            .with_remediation("Omit args to observe the open program, or turn off reuse_running to launch with arguments."));
-    }
     // Refused before the program starts where no picture can be taken.
     if !craft_anything_platform::window::SUPPORTED {
         return Err(craft_anything_platform::window::unsupported());
@@ -95,63 +86,71 @@ fn native_window_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let wait = Duration::from_secs(p.wait_secs.unwrap_or(8).clamp(1, 120));
     let dir = p.working_directory.unwrap_or_else(|| p.program.parent().map(PathBuf::from).unwrap_or_default());
     let cancel = ctx.cancel.clone();
-    let existing = if p.reuse_running { super::apple_runtime::running_program(ctx, &p.program)? } else { None };
-    let mut running = if existing.is_none() {
-        ctx.report(None, format!("Starting {} for {} s…", p.program.display(), wait.as_secs()));
-        Some(
-            Process::new(&p.program)
-                .args(&p.args)
-                .cwd(&dir)
-                .timeout(wait + Duration::from_secs(60))
-                .stdout_cap(64 * 1024)
-                .cancel_when(move || cancel.is_cancelled())
-                .label("the program")
-                .spawn()?,
-        )
-    } else {
-        ctx.report(None, format!("Observing the open window of {}…", p.program.display()));
-        None
-    };
-    let pid = existing.or_else(|| running.as_ref().map(|r| r.pid())).ok_or_else(|| ToolError::internal("No process was selected for capture."))?;
+    ctx.report(None, format!("Starting {} for {} s…", p.program.display(), wait.as_secs()));
+    let mut running = Process::new(&p.program)
+        .args(&p.args)
+        .cwd(&dir)
+        .timeout(wait + Duration::from_secs(60))
+        .stdout_cap(64 * 1024)
+        .cancel_when(move || cancel.is_cancelled())
+        .label("the program")
+        .behind_other_windows()
+        .spawn()?;
     let started = Instant::now();
-    while running.as_mut().is_some_and(|r| !r.is_finished()) && started.elapsed() < wait {
+    while started.elapsed() < wait {
         if ctx.cancel.is_cancelled() {
-            if let Some(running) = running.as_mut() {
-                running.kill_and_wait(Duration::from_secs(10));
-            }
+            running.kill_and_wait(Duration::from_secs(10));
             return Err(ToolError::cancelled());
+        }
+        if running.is_finished() {
+            break;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     let name = p.program.file_stem().map(|s| s.to_string_lossy().into_owned());
+    let pid = running.pid();
     let late_until = Instant::now() + LATE_WINDOW;
     let shot = process_tree::keep_looking(
         || {
             process_tree::capture(
                 pid,
                 || process_tree::snapshot(&ctx.cancel),
-                |owner| {
-                    ctx.cancel.check()?;
-                    craft_anything_platform::window::capture_window(owner, None)
+                |pid| {
+                    if ctx.cancel.is_cancelled() {
+                        return Err(ToolError::cancelled());
+                    }
+                    craft_anything_platform::window::capture_window(pid, None)
                 },
             )
         },
-        || Instant::now() < late_until && !ctx.cancel.is_cancelled() && running.as_mut().is_some_and(|r| !r.is_finished()),
+        || Instant::now() < late_until && !ctx.cancel.is_cancelled() && !running.is_finished(),
         LOOK_AGAIN,
-    );
-    let tree = shot.as_ref().ok().and_then(|(owner, _)| p.ui_tree.as_ref().map(|_| super::apple_runtime::ui_tree(ctx, *owner, UI_TREE_NODES)));
-    // Only close a process started here. The selected existing app and its children stay open.
-    if let Some(running) = running.as_mut()
-        && !running.kill_and_wait(Duration::from_secs(10))
-    {
+    )
+    // A launcher hands over to a program that isn't its child: last, its name finds the window.
+    .or_else(|e| match e.code {
+        ErrorCode::NotFound => craft_anything_platform::window::capture_window(running.pid(), name.as_deref()).map(|shot| (running.pid(), shot)),
+        _ => Err(e),
+    });
+    // Read while it still runs; a tree that can't be read is only left out.
+    let tree = shot.as_ref().ok().and_then(|(pid, _)| p.ui_tree.as_ref().map(|_| super::apple_runtime::ui_tree(ctx, *pid, UI_TREE_NODES)));
+    // Always closed again, picture or not, and confirmed before we return (a caller such as the
+    // CLI may exit right after, before a background kill would happen). Asked first, so it can
+    // stop helpers that aren't in its process group and let go of its files. The window's owner
+    // is asked: a launcher's child found among its descendants, or the program itself (never a
+    // same-named program found outside them, which isn't ours).
+    let owner = shot.as_ref().ok().map(|(pid, _)| *pid);
+    if !running.close_and_wait(owner, CLOSE_GRACE, Duration::from_secs(10)) {
         log::warn!("{} may still be running", p.program.display());
     }
-    let (observed_pid, shot) = shot?;
+    let (_, shot) = shot?;
     let png = encode_png(&Image { width: shot.width, height: shot.height, rgba: shot.rgba })?;
     if let Some(out) = &p.output {
+        if !out.is_absolute() {
+            return Err(ToolError::invalid("output must be an absolute path"));
+        }
         crate::project::write_atomic(out, &png)?;
     }
-    let mut result = json!({"title": shot.title, "app": shot.app, "width": shot.width, "height": shot.height, "after_secs": started.elapsed().as_secs(), "pid": observed_pid, "reused_running": existing.is_some()});
+    let mut result = json!({"title": shot.title, "app": shot.app, "width": shot.width, "height": shot.height, "after_secs": started.elapsed().as_secs()});
     if let Some(o) = result.as_object_mut() {
         if let Some(out) = &p.output {
             o.insert("output".into(), json!(out.display().to_string()));
@@ -174,7 +173,7 @@ fn native_window_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     }
     let mut b =
         EvidenceBuilder::new("native_window_capture", Subject { kind: "program".into(), sha256: None, name: name.clone() }, super::artifact_tools::env(ctx))
-            .params(json!({"program": p.program.display().to_string(), "args": p.args, "working_directory": dir, "wait_secs": wait.as_secs(), "reuse_running": p.reuse_running}))
+            .params(json!({"program": p.program.display().to_string(), "args": p.args, "working_directory": dir, "wait_secs": wait.as_secs()}))
             .result(result)
             .summary(format!("Pictured \"{}\" ({}×{}) after {} s.", shot.title, shot.width, shot.height, started.elapsed().as_secs()))
             .confidence(Confidence::Observed)
@@ -200,19 +199,6 @@ mod tests {
         let granted = CallOptions::new(Caller::Mcp).with_consent(Consent::Granted);
         assert!(e.call("native_window_capture", p, granted).unwrap_err().message.contains("isn't a program file"));
         let exe = std::env::current_exe().unwrap();
-        let reuse = json!({"program": exe, "reuse_running": true});
-        assert_eq!(e.call("native_window_capture", reuse, CallOptions::new(Caller::Mcp)).unwrap_err().code, ErrorCode::ConsentRequired);
-        let with_args = json!({"program": exe, "reuse_running": true, "args": ["--help"]});
-        assert!(
-            e.call("native_window_capture", with_args, CallOptions::new(Caller::Mcp).with_consent(Consent::Granted)).unwrap_err().message.contains("arguments")
-        );
-        let relative_output = json!({"program": exe, "output": "picture.png", "reuse_running": true});
-        assert!(
-            e.call("native_window_capture", relative_output, CallOptions::new(Caller::Mcp).with_consent(Consent::Granted))
-                .unwrap_err()
-                .message
-                .contains("output")
-        );
         let relative = json!({"program": exe, "ui_tree": "tree.json"});
         assert!(
             e.call("native_window_capture", relative, CallOptions::new(Caller::Mcp).with_consent(Consent::Granted)).unwrap_err().message.contains("ui_tree"),
@@ -229,10 +215,35 @@ mod tests {
                 "checked before anything starts"
             );
         }
-        // Where windows can't be pictured, nothing is started.
-        if !craft_anything_platform::window::SUPPORTED {
+        // Where windows can't be pictured (no X display on Linux, say), nothing is started.
+        let refused = if craft_anything_platform::window::SUPPORTED {
+            craft_anything_platform::window::check_can_see_windows().err().map(|e| e.code)
+        } else {
+            Some(ErrorCode::FeatureMissing)
+        };
+        if let Some(code) = refused {
             let err = e.call("native_window_capture", json!({"program": exe}), CallOptions::new(Caller::Mcp).with_consent(Consent::Granted)).unwrap_err();
-            assert_eq!(err.code, ErrorCode::FeatureMissing);
+            assert_eq!(err.code, code);
         }
+    }
+
+    /// A window the probe opens itself (osascript's own NSWindow), pictured as a launched program's.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs a desktop session and Screen Recording permission"]
+    fn a_started_programs_window_is_pictured() {
+        let script = r#"ObjC.import("Cocoa");
+var app = $.NSApplication.sharedApplication;
+app.setActivationPolicy($.NSApplicationActivationPolicyRegular);
+var w = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(200, 200, 400, 300), $.NSWindowStyleMaskTitled, $.NSBackingStoreBuffered, false);
+w.title = "Craft window probe";
+w.makeKeyAndOrderFront(null);
+app.activateIgnoringOtherApps(true);
+$.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(60));"#;
+        let e = Engine::new(crate::testing::session());
+        let params = json!({"program": "/usr/bin/osascript", "args": ["-l", "JavaScript", "-e", script], "wait_secs": 3});
+        let shot = e.call("native_window_capture", params, CallOptions::new(Caller::Mcp).with_consent(Consent::Granted)).unwrap().to_json()["result"].clone();
+        assert!(shot["title"].as_str().is_some_and(|t| t.contains("probe")), "{shot}");
+        assert!(shot["width"].as_u64().is_some_and(|w| w >= 400), "at least the window's own width: {shot}");
     }
 }

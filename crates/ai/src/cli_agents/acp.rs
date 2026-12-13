@@ -10,6 +10,7 @@
 use super::{McpCommand, display_for};
 use crate::model::Stop;
 use crate::{AgentEvent, Conversation, FailureKind, TurnFailure};
+use craft_anything_engine::tools::interaction_tools::CommandShell;
 use craft_anything_platform::sync::Mutex;
 use craft_anything_platform::{RunningProcess, StdinMode};
 use serde_json::{Value, json};
@@ -34,6 +35,8 @@ pub const ACP_AGENTS: &[(&str, &[&str])] = &[
     // Flags that belong to this mode (`--model`, `--no-leader`) go between `agent` and `stdio`.
     ("grok", &["agent"]),
     ("devin", &["acp"]),
+    // Its model goes by `session/set_config_option`, so it has no row in `ACP_MODEL_FLAGS`.
+    ("kimi-code", &["acp"]),
 ];
 
 /// Agents whose ACP mode takes the backend's model (`cli_model`), and the flag after the ACP
@@ -100,7 +103,7 @@ pub type Approver = Arc<dyn Fn(&str, &Value) -> bool + Send + Sync>;
 /// our tool server limits itself) is allowed. There is no project to check paths against in a chat,
 /// so nothing of the agent's own is let through.
 pub fn clean_room_chat_approver() -> Approver {
-    Arc::new(|tool, _input| !matches!(tool, "Read" | "Write" | "Bash" | "WebFetch"))
+    Arc::new(|tool, _input| !(matches!(tool, "Read" | "Write" | "WebFetch") || CommandShell::of_tool(tool).is_some()))
 }
 
 /// Session metadata only: no prompt is sent to discover a model's selectable settings.
@@ -122,11 +125,18 @@ fn policy_action(call: &Value) -> (String, Value) {
     };
     match call.get("kind").and_then(Value::as_str).unwrap_or("other") {
         "edit" | "delete" | "move" => ("Write".into(), json!({"file_path": path})),
-        "execute" => ("Bash".into(), json!({"command": command})),
+        // The agent picks the shell (cmd on Windows, perhaps), so its command isn't read as Bash
+        // would read it.
+        "execute" => (CommandShell::Unknown.approval_name().into(), json!({"command": command})),
         "read" | "search" => ("Read".into(), json!({"file_path": path})),
         "fetch" => ("WebFetch".into(), call.get("rawInput").cloned().unwrap_or(Value::Null)),
         "think" | "switch_mode" => ("TodoWrite".into(), Value::Null),
-        _ => (s("/title").unwrap_or_else(|| "an unnamed tool".into()), call.get("rawInput").cloned().unwrap_or(Value::Null)),
+        _ => {
+            let title = s("/title").unwrap_or_else(|| "an unnamed tool".into());
+            // A title that names a shell (`Bash`) runs in one we don't know.
+            let tool = if CommandShell::of_tool(&title).is_some() { CommandShell::Unknown.approval_name().into() } else { title };
+            (tool, call.get("rawInput").cloned().unwrap_or(Value::Null))
+        }
     }
 }
 
@@ -195,13 +205,7 @@ pub struct AcpCore {
     /// The saved session a builder's turn was to continue couldn't be had, so the run starts a
     /// new one from the brief instead ([`crate::Conversation::session_lost`]).
     lost: bool,
-    /// The agent's thought so far, which arrives in pieces: each whole line is said as one status,
-    /// and the rest when anything else comes from the agent ([`AcpCore::think`]).
-    thought: String,
 }
-
-/// A thought this long with no line break is said as it is, so one never waits without end.
-const LONGEST_THOUGHT: usize = 2000;
 
 impl AcpCore {
     pub fn new(backend: &str, agent: &str, agent_name: &str, cwd: PathBuf, mcp: McpCommand, resume: Option<String>) -> Self {
@@ -233,7 +237,6 @@ impl AcpCore {
             auth: None,
             can_load: false,
             lost: false,
-            thought: String::new(),
         }
     }
 
@@ -372,10 +375,7 @@ impl AcpCore {
     pub fn line(&mut self, line: &str) -> Vec<Out> {
         let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { return Vec::new() };
         let method = msg.get("method").and_then(Value::as_str);
-        // Anything but more of a thought ends the thought, before what it brings.
-        let thinking = method == Some("session/update") && msg.pointer("/params/update/sessionUpdate").and_then(Value::as_str) == Some("agent_thought_chunk");
-        let mut out = if thinking { Vec::new() } else { self.end_thought() };
-        out.extend(match (method, msg.get("id")) {
+        match (method, msg.get("id")) {
             (Some(m), Some(id)) => self.agent_request(m, id.clone(), msg.get("params").unwrap_or(&Value::Null)),
             // session/load replays history before its response, not activity in the new turn.
             (Some("session/update"), None) if self.pending.values().any(|p| *p == Pending::LoadSession) => Vec::new(),
@@ -383,40 +383,7 @@ impl AcpCore {
             (Some(_), None) => Vec::new(),
             (None, Some(id)) => self.response(id.as_u64().unwrap_or(0), &msg),
             (None, None) => Vec::new(),
-        });
-        out
-    }
-
-    /// Take in a piece of the agent's thought: one status for each line it completes (a status per
-    /// piece would be a line per word in the activity log and the CLI).
-    fn think(&mut self, text: &str) -> Vec<Out> {
-        let mut out = Vec::new();
-        let mut characters = self.thought.chars().count();
-        for character in text.chars() {
-            if self.thought.len() + character.len_utf8() > LONGEST_THOUGHT || characters >= crate::rebuild::activity::LONGEST_LINE {
-                out.extend(self.end_thought());
-                characters = 0;
-            }
-            if character == '\n' {
-                out.extend(self.end_thought());
-                characters = 0;
-            } else {
-                self.thought.push(character);
-                characters += 1;
-            }
-            if self.thought.len() >= LONGEST_THOUGHT || characters >= crate::rebuild::activity::LONGEST_LINE {
-                out.extend(self.end_thought());
-                characters = 0;
-            }
         }
-        out
-    }
-
-    /// The thought left unfinished, as one status, or nothing.
-    fn end_thought(&mut self) -> Vec<Out> {
-        let rest = std::mem::take(&mut self.thought);
-        let rest = rest.trim();
-        if rest.is_empty() { Vec::new() } else { vec![Out::Event(AgentEvent::Status { text: rest.to_string() })] }
     }
 
     fn fail(&mut self, message: String, remediation: Option<String>) -> Vec<Out> {
@@ -425,9 +392,16 @@ impl AcpCore {
     }
 
     fn turn_done(&self) -> Out {
-        // This client has no attributable ACP usage totals. Leave the cost unknown instead of
-        // treating another provider's prices, or a session-wide total, as this turn's bill.
-        Out::Event(AgentEvent::TurnDone { backend: self.backend.clone(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false })
+        // ACP usage updates describe the current context, without a per-turn token split.
+        // Leave usage and cost unknown.
+        Out::Event(AgentEvent::TurnDone {
+            backend: self.backend.clone(),
+            input_tokens: 0,
+            output_tokens: 0,
+            tokens_unknown: true,
+            cost_usd: None,
+            cost_is_estimate: false,
+        })
     }
 
     fn response(&mut self, id: u64, msg: &Value) -> Vec<Out> {
@@ -597,10 +571,11 @@ impl AcpCore {
         // A message still waiting for the session has no prompt to cancel: its turn ends here.
         let waiting = !self.queued.is_empty() && !self.pending.values().any(|p| *p == Pending::Prompt);
         self.queued.clear();
-        let mut out = self.end_thought();
-        out.extend(
-            self.asks.drain().map(|(_, (id, _))| Out::Send(json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}).to_string())),
-        );
+        let mut out: Vec<Out> = self
+            .asks
+            .drain()
+            .map(|(_, (id, _))| Out::Send(json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}).to_string()))
+            .collect();
         if let Some(sid) = self.session.clone().filter(|_| self.pending.values().any(|p| *p == Pending::Prompt)) {
             out.push(Out::Send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}).to_string()));
         }
@@ -615,7 +590,7 @@ impl AcpCore {
         let text = || u.pointer("/content/text").and_then(Value::as_str).unwrap_or_default().to_string();
         let ev = match s("sessionUpdate").as_str() {
             "agent_message_chunk" => AgentEvent::TextDelta { text: text() },
-            "agent_thought_chunk" => return self.think(&text()),
+            "agent_thought_chunk" => AgentEvent::Status { text: text() },
             "plan" => {
                 let steps: Vec<String> = u
                     .get("entries")
@@ -672,21 +647,6 @@ struct Shared {
 type SharedRef = Arc<Mutex<Option<Shared>>>;
 
 impl Shared {
-    fn output(&mut self, line: &str, tx: &Sender<AgentEvent>) {
-        if !line.trim().is_empty() {
-            for output in self.core.end_thought() {
-                if let Out::Event(event) = output {
-                    let _ = tx.send(event);
-                }
-            }
-            let _ = tx.send(AgentEvent::Output { text: line.to_string() });
-        }
-        if self.stderr.len() >= 20 {
-            self.stderr.pop_front();
-        }
-        self.stderr.push_back(line.to_string());
-    }
-
     /// Carry out what the core asked for. A decision runs on its own thread (it may wait for the
     /// person) so the agent's output keeps being read.
     fn apply(&mut self, outs: Vec<Out>, shared: &SharedRef, tx: &Sender<AgentEvent>, busy: &Arc<AtomicBool>) {
@@ -754,6 +714,7 @@ pub struct AcpConversation {
     /// The backend's stored key and its `authMethods` id, for an agent that asks the host to
     /// `authenticate` (`ACP_KEY_AGENTS`: Devin).
     auth: Option<(String, String)>,
+    /// The run is in Deep mode; otherwise our CLI the agent runs stays in Clean room.
     deep: bool,
 }
 
@@ -900,7 +861,7 @@ impl AcpConversation {
         }
     }
 
-    /// Mode inherited by our CLI launched by this agent.
+    /// The run's mode, passed to our CLI the agent runs ([`craft_anything_engine::agent_env_value`]).
     pub fn with_deep(mut self, deep: bool) -> Self {
         self.deep = deep;
         self
@@ -934,7 +895,8 @@ impl AcpConversation {
             .process(&self.program)
             .args(&self.args)
             .cwd(&self.cwd)
-            // Our own CLI, started from inside the agent, calls tools as an agent (not the person).
+            // Our own CLI, started from inside the agent, calls tools as an agent (not the person),
+            // in the run's mode.
             .env(craft_anything_engine::AGENT_ENV, craft_anything_engine::agent_env_value(self.deep))
             .stdin(StdinMode::Piped)
             // One process serves the whole chat; a builder turn may take hours.
@@ -949,9 +911,15 @@ impl AcpConversation {
                 }
             })
             .on_stderr_line(move |l| {
+                if !l.trim().is_empty() {
+                    let _ = tx_err.send(AgentEvent::Output { text: l.to_string() });
+                }
                 let mut g = shared_err.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(s) = g.as_mut() {
-                    s.output(l, &tx_err);
+                    if s.stderr.len() >= 20 {
+                        s.stderr.pop_front();
+                    }
+                    s.stderr.push_back(l.to_string());
                 }
             })
             .label(name.clone())
@@ -997,6 +965,7 @@ impl AcpConversation {
                     backend: self.backend.clone(),
                     input_tokens: 0,
                     output_tokens: 0,
+                    tokens_unknown: true,
                     cost_usd: None,
                     cost_is_estimate: false,
                 });
@@ -1041,9 +1010,6 @@ impl Conversation for AcpConversation {
             self.failure = Some(TurnFailure::new(if ready { FailureKind::Transient } else { FailureKind::Unknown }));
             let tail = self.lock().as_ref().map(|s| s.stderr.iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
             events.extend(self.rx.try_iter());
-            // What it was thinking when it stopped, before the error.
-            let thought = self.lock().as_mut().map(|s| s.core.end_thought()).unwrap_or_default();
-            events.extend(thought.into_iter().filter_map(|o| if let Out::Event(e) = o { Some(e) } else { None }));
             let command = craft_anything_platform::process::printable_command(std::ffi::OsStr::new(&self.program), &self.args);
             let check = format!("{} --version", crate::ssh::shell_quote(&self.program));
             let log = self.logs.as_ref().and_then(|dir| {
@@ -1066,7 +1032,14 @@ impl Conversation for AcpConversation {
                 )),
                 log,
             });
-            events.push(AgentEvent::TurnDone { backend: self.backend.clone(), input_tokens: 0, output_tokens: 0, cost_usd: None, cost_is_estimate: false });
+            events.push(AgentEvent::TurnDone {
+                backend: self.backend.clone(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: true,
+                cost_usd: None,
+                cost_is_estimate: false,
+            });
         }
         events
     }
@@ -1094,121 +1067,6 @@ impl Drop for AcpConversation {
 
 #[cfg(test)]
 mod tests {
-    fn progress_ready_core() -> AcpCore {
-        let mut c = core(None);
-        c.start();
-        c.prompt("Build it.");
-        c.line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
-        c.line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}"#);
-        c
-    }
-    fn progress_think(c: &mut AcpCore, text: &str) -> Vec<AgentEvent> {
-        events(update(c, json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":text}})))
-    }
-    #[test]
-    fn review_one_oversized_thought_chunk_is_bounded_without_losing_visible_text() {
-        let mut c = progress_ready_core();
-        let original = "界".repeat(12000);
-        let mut chunks = progress_think(&mut c, &original);
-        chunks.extend(events(c.cancel()));
-        let parts: Vec<_> = chunks.into_iter().filter_map(|e| if let AgentEvent::Status { text } = e { Some(text) } else { None }).collect();
-        assert!(parts.iter().all(|p| p.len() <= 2000 && p.chars().count() <= 600), "each emitted status must fit the log's visible bound");
-        assert_eq!(parts.concat(), original);
-    }
-
-    #[test]
-    fn review_a_multiline_thought_chunk_keeps_every_line_in_order() {
-        let mut c = progress_ready_core();
-        let original = (0..12000).map(|i| format!("line {i}\n")).collect::<String>();
-        let chunks = progress_think(&mut c, &original);
-        let parts: Vec<_> = chunks.into_iter().filter_map(|e| if let AgentEvent::Status { text } = e { Some(text) } else { None }).collect();
-        assert_eq!(parts.len(), 12000);
-        assert_eq!(parts.first().unwrap(), "line 0");
-        assert_eq!(parts.last().unwrap(), "line 11999");
-    }
-
-    #[test]
-    fn review_program_stderr_separates_thought_fragments_in_event_order() {
-        let mut core = progress_ready_core();
-        assert!(progress_think(&mut core, "Before diagnostic").is_empty());
-        let mut shared = Shared { core, stdin: None, stderr: VecDeque::new(), approver: None };
-        let (tx, rx) = std::sync::mpsc::channel();
-        shared.output("warning: fixture", &tx);
-        let mut got: Vec<_> = rx.try_iter().collect();
-        got.extend(progress_think(&mut shared.core, "After diagnostic\n"));
-        assert_eq!(
-            got,
-            [
-                AgentEvent::Status { text: "Before diagnostic".into() },
-                AgentEvent::Output { text: "warning: fixture".into() },
-                AgentEvent::Status { text: "After diagnostic".into() }
-            ]
-        );
-    }
-
-    #[test]
-    fn progress_thought_fragments_form_lines_before_other_events() {
-        let mut c = progress_ready_core();
-        let mut said = Vec::new();
-        for piece in ["Read ", "the code.\nThen ", "", "build"] {
-            said.extend(progress_think(&mut c, piece));
-        }
-        assert_eq!(said, [AgentEvent::Status { text: "Read the code.".into() }]);
-        assert_eq!(
-            events(update(&mut c, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}))),
-            [AgentEvent::Status { text: "Then build".into() }, AgentEvent::TextDelta { text: "Done.".into() }]
-        );
-    }
-    #[test]
-    fn progress_thought_remainder_is_flushed_on_cancel_and_turn_end() {
-        for cancel in [true, false] {
-            let mut c = progress_ready_core();
-            assert!(progress_think(&mut c, "Half a thought").is_empty());
-            let ended = if cancel { events(c.cancel()) } else { events(c.line(r#"{"jsonrpc":"2.0","id":3,"result":{}}"#)) };
-            assert!(matches!(ended.first(),Some(AgentEvent::Status{text}) if text=="Half a thought"));
-            assert!(progress_think(&mut c, "Next line\n").iter().all(|event| !matches!(event,AgentEvent::Status{text} if text.contains("Half a thought"))));
-        }
-    }
-    #[test]
-    fn progress_long_unbroken_unicode_thought_is_released_without_loss() {
-        let mut c = progress_ready_core();
-        let mut released = String::new();
-        for _ in 0..100 {
-            for event in progress_think(&mut c, &"界".repeat(10)) {
-                if let AgentEvent::Status { text } = event {
-                    released.push_str(&text);
-                }
-            }
-        }
-        assert!(!released.is_empty(), "a long unfinished thought must not be held forever");
-        for event in events(c.cancel()) {
-            if let AgentEvent::Status { text } = event {
-                released.push_str(&text);
-            }
-        }
-        assert_eq!(released, "界".repeat(1000));
-    }
-
-    #[test]
-    fn boundary_acp_inherits_the_run_mode_without_starting_a_process() {
-        for deep in [false, true] {
-            let config = crate::BackendConfig {
-                name: "Test".into(),
-                kind: crate::BackendKind::AgentCli,
-                model: "gemini-cli".into(),
-                base_url: None,
-                ssh_host: None,
-                enabled: true,
-            };
-            let options =
-                crate::BackendOptions { command: Some(std::env::current_exe().unwrap().display().to_string()), acp: Some(true), ..Default::default() };
-            let mut spec = super::super::CliSpec::new(config, options, false, None);
-            spec.deep = deep;
-            let conversation = super::super::acp_for(&spec).unwrap();
-            assert_eq!(conversation.deep, deep);
-        }
-    }
-
     use super::*;
 
     #[test]
@@ -1305,9 +1163,13 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"fn main"}}]}}}"#,
         ));
         assert!(matches!(&ev[..], [AgentEvent::ToolFinished { ok: true, summary, tool, .. }] if summary == "fn main" && tool == "Read main.rs"));
+        let usage = c.line(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"usage_update","used":850,"size":100000}}}"#,
+        );
+        assert!(events(usage).is_empty(), "context usage is not a per-turn token count");
         let end = c.line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#);
         assert!(end.contains(&Out::TurnEnded));
-        assert!(matches!(events(end)[..], [AgentEvent::TurnDone { .. }]));
+        assert!(matches!(events(end)[..], [AgentEvent::TurnDone { tokens_unknown: true, cost_usd: None, .. }]));
         // The next message goes straight out on the same session.
         assert_eq!(sent(&c.prompt("And then?"))[0]["params"]["sessionId"], "s-1");
     }
@@ -1644,7 +1506,12 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         assert_eq!(sent(&c.answer(call_id, false))[0]["result"]["outcome"]["optionId"], "no");
 
         let run = |kind: &str, raw: Value| policy_action(&json!({"kind": kind, "title": "t", "rawInput": raw}));
-        assert_eq!(run("execute", json!({"command": "npm run build"})), ("Bash".to_string(), json!({"command": "npm run build"})));
+        // #2535: the agent's shell isn't known to be POSIX, so its commands aren't asked about as Bash.
+        assert_eq!(run("execute", json!({"command": "npm run build"})), ("Shell".to_string(), json!({"command": "npm run build"})));
+        assert_eq!(run("other", json!({"command": "cat craft.json"})).0, "t");
+        let titled = |title: &str| policy_action(&json!({"kind": "other", "title": title, "rawInput": {"command": "cat craft.json"}})).0;
+        assert_eq!(titled("Bash"), "Shell", "a title can't make a command Bash");
+        assert_eq!(titled("Cmd"), "Shell");
         assert_eq!(run("execute", json!({"command": ["cargo", "build"]})).1, json!({"command": "cargo build"}));
         assert_eq!(run("read", json!({"path": "/a"})).0, "Read");
         assert_eq!(run("fetch", json!({"url": "https://x"})).0, "WebFetch");

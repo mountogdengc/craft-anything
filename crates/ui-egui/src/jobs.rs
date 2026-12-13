@@ -87,7 +87,8 @@ impl<T: Send + 'static> Jobs<T> {
         self.repaint.as_ref()
     }
 
-    /// Boundary for reads begun before a completed role-save job.
+    /// The id the next job will get. Ids only go up, so a job with a smaller id was started
+    /// earlier.
     pub fn next_id(&self) -> u64 {
         self.next
     }
