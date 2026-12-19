@@ -6,6 +6,12 @@ agent may pick up; [roadmap-history.md](roadmap-history.md) keeps what's finishe
 2026-11-02 from `main` at `2e4afc5`. The release state (R5.1 and the phase table) was refreshed on
 2026-12-07: v0.6.1 is the latest published release and v0.7.0 is a draft.
 
+The fork adopted upstream stable v0.7.0 on 2026-12-13 (`90b03d8`). The previous Planning Dev
+baseline is preserved at `archive/pre-v0.7.0-planning-dev` (`e53bb67`), also the first parent of
+that adoption commit. Existing fork projects must migrate safely before fork-specific features
+are ported or further fork development begins. The upstream release notes below describe the
+inherited roadmap, not the current fork baseline.
+
 ## How to use this file
 
 - Each item has an **id** (`R<milestone>.<n>`), an **owner**, a **status** and a list of
@@ -73,6 +79,7 @@ Issues are ranked by people affected and how badly, after leaving out what's alr
 
 | Phase | Item | Depends on | Why here |
 |---|---|---|---|
+| First (fork) | R5.9 Migration compatibility for existing projects | — | Make existing Planning Dev projects safe to reopen and continue on v0.7.0 before further fork work |
 | 0 Ship | R5.1 The next release | — | v0.7.0 is a draft built from `release` (`0f79f1e`); publishing waits for the packaged Deep-build check on macOS and Windows |
 | 0 | R5.2 Keeping contributions moving | — | `main` isn't protected, first-time contributors' CI is held, and a waiting PR fixes a safety bug |
 | 1 Builds that work | R5.3 A builder that can't make progress stops | — | Costs people money or quota on every backend; small |
@@ -93,6 +100,36 @@ Issues are ranked by people affected and how badly, after leaving out what's alr
 ---
 
 ## M5 Works for real people
+
+### R5.9 Migration compatibility for existing projects
+Owner: maintainers · Status: todo
+
+The first fork priority is compatibility with projects saved by the archived Planning Dev build,
+including its R5.8 planning extension. Keep the archive unchanged as the reference for old
+formats and behaviour. Do not assume that upstream v0.7.0 already supports these projects.
+
+- [ ] Inventory differences between the archived and current project, configuration and
+      inbox formats and their versions; identify which data and planning state v0.7.0
+      can read, migrate or cannot yet represent. Record the migration contract.
+- [ ] Implement non-destructive, versioned migration with a recoverable backup of the original
+      records. Preserve existing app files, project identity, history, saved requests, settings,
+      approvals and planning data. Report unsupported or corrupt records without silently
+      discarding data, resetting progress or overwriting the original.
+- [ ] Provide a clear compatibility result when opening an old project, through the desktop
+      app and the headless interface. Migrations must be safe to retry and must not start a
+      builder, issue a paid request or execute project code merely by opening the project.
+- [ ] Test representative archived projects against the new baseline with synthetic or
+      sanitized fixtures: open, migrate, save, close and reopen; verify the original backup,
+      retained plan and history, queued work and generated files. Cover interrupted migration,
+      unknown versions, corrupt records and repeated opens.
+- [ ] Validate a copied real Planning Dev project on Windows: open and inspect the migrated
+      project, then explicitly continue it with an appropriate builder. Document limitations,
+      rollback steps and any remaining differences before declaring migration compatibility
+      complete.
+
+Until R5.9 is complete, defer porting the rest of R5.8 and other fork-specific features. R5.8
+keeps its original id and history on the archive branch; reassess its pending changes against
+v0.7.0 after migration compatibility is established.
 
 ### R5.1 The next release
 Owner: maintainers · Status: in progress
